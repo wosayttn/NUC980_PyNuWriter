@@ -1,6 +1,6 @@
 """NUC980, NUC970/N9H30 and NUC990 NuWriter with a MA35-style Python/CLI interface.
 
-NUC990 currently uses the NUC980 protocol with separate DDR and XUSB resources.
+Each series selects its own protocol and resource handling.
 
 Protocol reference: NUC980_NuWriter_Win and NUC970_NuWriter (PC tools and NuWriterFW).
 The C++ sources are reference material, not runtime dependencies.
@@ -8,6 +8,7 @@ The C++ sources are reference material, not runtime dependencies.
 
 import argparse
 import configparser
+import csv
 import hashlib
 import importlib
 import io
@@ -19,7 +20,7 @@ import subprocess
 import sys
 import time
 import zlib
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -31,6 +32,8 @@ TRANSFER_SIZE = 4096
 ACK = 0x55AA55AA
 NUC980_MEDIA = {"SDRAM": 0, "NAND": 3, "SD": 5, "SPINOR": 7, "SPINAND": 9}
 NUC970_MEDIA = {"SDRAM": 0, "NAND": 3, "SD": 5, "SPINOR": 7, "MTP": 9}
+NUC990_MEDIA = {"SDRAM": 0, "NAND": 1, "SD": 2, "SD1": 3, "SPINOR": 4, "SPINAND": 5}
+MA35_MEDIA = {"SDRAM": 0, "NAND": 1, "SD": 2, "SPINOR": 3, "SPINAND": 4, "SD1": 7}
 MEDIA = NUC980_MEDIA
 IMAGE_TYPES = {"data": 0, "env": 1, "loader": 2, "pack": 3, "partition": 3, "mtp": 15}
 DEV_DDR_SRAM = 0
@@ -68,6 +71,15 @@ NUC970_INFO_FIELDS = (
 )
 INFO_STRUCT = NUC980_INFO_STRUCT
 INFO_FIELDS = NUC980_INFO_FIELDS
+MA35_INFO_STRUCT = struct.Struct("<8I4B5I2H4B3I4BI")
+MA35_INFO_FIELDS = (
+    "nand_page_per_block", "nand_page_size", "nand_block_count", "nand_bad_block_count",
+    "nand_spare_size", "nand_user", "spi_id", "spi_user", "spi_quad", "spi_read_status",
+    "spi_write_status", "spi_status", "spi_dummy", "emmc_blocks", "sd_blocks", "spinand_user",
+    "spinand_id", "spinand_page_size", "spinand_spare_size", "spinand_quad", "spinand_read_status",
+    "spinand_write_status", "spinand_status", "spinand_dummy", "spinand_block_count",
+    "spinand_page_per_block", "led_port", "led_pin", "led_on", "led_off", "pdid",
+)
 
 
 @dataclass(frozen=True)
@@ -79,7 +91,7 @@ class ChipProfile:
     ddr_subdir: str
     xusb_subdir: str
     xusb_names: dict
-    info_struct: struct.Struct
+    info_struct: Optional[struct.Struct]
     info_fields: tuple
     info_trailing_ack: Optional[int]
     boot_header_size: int
@@ -87,6 +99,8 @@ class ChipProfile:
     spi_batch_burn: bool
     spi_fixed_verify_chunk: bool
     supports_aes_mtp: bool
+    out_endpoint: int = 0x02
+    address_bits: int = 32
 
 
 NUC980_PROFILE = ChipProfile(
@@ -123,9 +137,21 @@ NUC970_PROFILE = ChipProfile(
     spi_fixed_verify_chunk=True,
     supports_aes_mtp=True,
 )
-NUC990_PROFILE = replace(NUC980_PROFILE, name="nuc990", display_name="NUC990",
-                         ddr_subdir="nuc990", xusb_subdir="nuc990")
-CHIP_PROFILES = {"nuc980": NUC980_PROFILE, "nuc970": NUC970_PROFILE, "nuc990": NUC990_PROFILE}
+NUC990_PROFILE = ChipProfile(
+    name="nuc990", display_name="NUC990", ddr_size_reg=0xB0002010, other_ddr_size_reg=0xB0001810,
+    ddr_subdir="nuc990", xusb_subdir="nuc990", xusb_names={size: "xusb.bin" for size in (4, 5, 6, 7)},
+    info_struct=None, info_fields=(), info_trailing_ack=None, boot_header_size=0, media=NUC990_MEDIA,
+    spi_batch_burn=False, spi_fixed_verify_chunk=False, supports_aes_mtp=False,
+)
+MA35_PROFILE = ChipProfile(
+    name="ma35", display_name="MA35", ddr_size_reg=0, other_ddr_size_reg=0,
+    ddr_subdir="ma35", xusb_subdir="ma35", xusb_names={0: "xusb.bin"},
+    info_struct=MA35_INFO_STRUCT, info_fields=MA35_INFO_FIELDS, info_trailing_ack=None,
+    boot_header_size=0, media=MA35_MEDIA, spi_batch_burn=False, spi_fixed_verify_chunk=False,
+    supports_aes_mtp=False, out_endpoint=0x01, address_bits=64,
+)
+CHIP_PROFILES = {"nuc980": NUC980_PROFILE, "nuc970": NUC970_PROFILE, "nuc990": NUC990_PROFILE,
+                 "ma35": MA35_PROFILE}
 
 
 class NuWriterError(Exception):
@@ -137,6 +163,431 @@ def get_chip_profile(chip):
         raise NuWriterError(f"Unsupported chip: {chip}; expected one of {', '.join(CHIP_PROFILES)}")
     return CHIP_PROFILES[chip.strip().lower()]
 
+
+class NativePackProtocol:
+    WRITE: int
+    PACK_HEADER = struct.Struct("<4sIII")
+    PACK_CHILD = struct.Struct("<QQII")
+    PACK_MAGIC = b" TVN"
+
+    @staticmethod
+    def request(start, length, action, option=0):
+        raise NotImplementedError
+
+    @classmethod
+    def encode_pack(cls, images):
+        records = list(images)
+        if not 1 <= len(records) <= 12:
+            raise ValueError("Native Pack requires between 1 and 12 images")
+        body = bytearray(struct.pack("<II", len(records), 0xFFFFFFFF))
+        for start, kind, payload in records:
+            cls.request(start, len(payload), cls.WRITE, kind)
+            body.extend(cls.PACK_CHILD.pack(len(payload), start, kind, 0xFFFFFFFF))
+            body.extend(payload)
+            body.extend(b"\xff" * (-(len(body) + 8) % 16))
+        return cls.PACK_MAGIC + struct.pack("<I", zlib.crc32(body)) + body
+
+    @classmethod
+    def decode_pack(cls, data):
+        if len(data) < cls.PACK_HEADER.size:
+            raise ValueError("Native Pack header is truncated")
+        marker, checksum, count, reserved = cls.PACK_HEADER.unpack_from(data)
+        if marker != cls.PACK_MAGIC or reserved != 0xFFFFFFFF or not 1 <= count <= 12:
+            raise ValueError("Invalid native Pack header")
+        if zlib.crc32(data[8:]) != checksum:
+            raise ValueError("Native Pack CRC32 mismatch")
+        position = cls.PACK_HEADER.size
+        images = []
+        for index in range(count):
+            if position + cls.PACK_CHILD.size > len(data):
+                raise ValueError(f"Native Pack image {index} header is truncated")
+            length, start, kind, reserved = cls.PACK_CHILD.unpack_from(data, position)
+            cls.request(start, length, cls.WRITE, kind)
+            position += cls.PACK_CHILD.size
+            end = position + length
+            aligned_end = (end + 15) & ~15
+            if reserved != 0xFFFFFFFF or aligned_end > len(data):
+                raise ValueError(f"Native Pack image {index} is truncated or invalid")
+            if data[end:aligned_end] != b"\xff" * (aligned_end - end):
+                raise ValueError(f"Native Pack image {index} padding is invalid")
+            images.append((start, kind, bytes(data[position:end])))
+            position = aligned_end
+        if position != len(data):
+            raise ValueError("Native Pack contains trailing data")
+        return images
+
+
+class Ma35Protocol(NativePackProtocol):
+    LOAD = 1
+    WRITE = 2
+    ERASE = 3
+    READ = 4
+    MSC = 5
+    EXECUTE = 2
+    REQUEST = struct.Struct("<QQII")
+    MEDIA = MA35_MEDIA
+
+    @staticmethod
+    def number(value, label):
+        try:
+            result = value if type(value) is int else int(value, 0)
+        except (TypeError, ValueError) as error:
+            raise NuWriterError(f"Invalid MA35 {label}: {value}") from error
+        if type(result) is not int or not 0 <= result <= 0xFFFFFFFFFFFFFFFF:
+            raise NuWriterError(f"MA35 {label} exceeds the unsigned 64-bit range")
+        return result
+
+    @staticmethod
+    def media(value):
+        key = str(value).upper()
+        return {"DDR": "SDRAM", "SRAM": "SDRAM", "EMMC": "SD", "SD": "SD1",
+                "SDH0": "SD", "SDH1": "SD1"}.get(key, key)
+
+    @staticmethod
+    def load_ddr(path):
+        data = Path(path).read_bytes()
+        if (not 0 < len(data) <= 0xFFFF or Path(path).suffix.lower() != ".bin"
+                or Path(path).name in {"enc_ma35_nuwriter.bin", "nuwriter.bin", "otp_writer.bin"}):
+            raise NuWriterError("MA35 DDR initialization requires a native .bin file of 1..65535 bytes")
+        return data
+
+    @staticmethod
+    def load_firmware(path):
+        data = Path(path).read_bytes()
+        if not data or data[:4] == b"WBZ\xa5":
+            raise NuWriterError("MA35 requires its native raw xusb.bin, not a NUC980 container")
+        return 0x87000000, data
+
+    @staticmethod
+    def expected_pdid(config):
+        filename = config.ddr().name
+        if filename.lower() == "ddr_auto.bin":
+            return 0
+        mapping = config.resource_dir / "sys_cfg" / "ma35" / "mapping.txt"
+        values = {}
+        with mapping.open(encoding="utf-8-sig", newline="") as stream:
+            for row in csv.reader(stream):
+                if not row or row[0].strip().startswith("#"):
+                    continue
+                if len(row) != 2 or not row[0].strip() or row[0].strip() in values:
+                    raise NuWriterError("Invalid or duplicated MA35 PDID mapping row")
+                value = Ma35Protocol.number(row[1].strip(), "PDID")
+                if value > 0xFFFFFFFF:
+                    raise NuWriterError("MA35 PDID exceeds its 32-bit INFO field")
+                values[row[0].strip()] = value
+        return values.get(filename)
+
+    @staticmethod
+    def user_info(config):
+        values = dict.fromkeys(MA35_INFO_FIELDS, 0)
+        values.update(led_port=9, led_pin=15, led_on=0, led_off=1)
+        if config.mode == "NAND" and config.yes("NAND", "using_user_defined"):
+            values.update(nand_user=1, nand_block_count=config.number("NAND", "blockperflash"),
+                          nand_page_per_block=config.number("NAND", "pageperblock"))
+        if config.mode in {"SPINOR", "SPINAND"} and config.yes(config.mode, "using_user_defined"):
+            prefix = "spi" if config.mode == "SPINOR" else "spinand"
+            values[prefix + "_user"] = 1
+            for suffix, key in (("quad", "quad_read_command"), ("read_status", "read_status_command"),
+                                ("write_status", "write_status_command"), ("status", "status_value"),
+                                ("dummy", "dummy_bytes")):
+                values[prefix + "_" + suffix] = config.number(config.mode, key, 0)
+            if prefix == "spinand":
+                for suffix, key in (("page_size", "page_size"), ("spare_size", "spare_area"),
+                                    ("block_count", "blockperflash"), ("page_per_block", "pageperflash")):
+                    values[prefix + "_" + suffix] = config.number(config.mode, key)
+        try:
+            return MA35_INFO_STRUCT.pack(*(values[name] for name in MA35_INFO_FIELDS))
+        except struct.error as error:
+            raise NuWriterError(f"MA35 INFO settings exceed their field widths: {error}") from error
+
+    @classmethod
+    def config_from_arguments(cls, args, document=None):
+        if (args.convert or args.aes_key or args.mtp_option or args.mtp_mode
+                or args.mtp_disable_encrypt or args.mtp_lock or args.dtb or args.dtb_addr or args.bootargs is not None):
+            raise NuWriterError("MA35 secure conversion, OTP/MTP, AES-key and DTB/bootargs options are not implemented")
+        if args.massproduct:
+            raise NuWriterError("MA35 mass production is not enabled in this integration stage")
+        root = Path(args.resource_dir) if args.resource_dir else Path(__file__).resolve().parent
+        option = args.option[0].lower() if args.option else None
+        if args.pack:
+            if document is None and (not args.config or Path(args.config).suffix.lower() != ".json"):
+                raise NuWriterError("MA35 Pack generation requires a native JSON configuration")
+            if args.attach or args.device or args.type or args.exec_addr or args.flash_size or args.ddr or option:
+                raise NuWriterError("MA35 Pack generation is offline; hardware options are not accepted")
+            path = Path(args.config).resolve() if args.config else None
+            directory = path.parent if path is not None else Path.cwd()
+            if document is None:
+                with path.open(encoding="utf-8-sig") as stream:
+                    document = json.load(stream)
+            if not isinstance(document, dict) or not isinstance(document.get("image"), list):
+                raise NuWriterError("MA35 Pack JSON requires an image array")
+            if document.get("storage"):
+                raise NuWriterError("MA35 offline Pack does not apply storage/partition conversion settings")
+            if any(key in document for key in ("aeskey", "ecdsakey", "header", "secureboot")):
+                raise NuWriterError("MA35 Pack accepts prepared images, not a secure-boot conversion configuration")
+            if "chip" in document:
+                declared = document["chip"]
+                if not isinstance(declared, str) or declared.strip().lower() != "ma35":
+                    raise NuWriterError("MA35 Pack chip does not match --chip ma35")
+            mode = cls.media(args.media or document.get("mode", document.get("media", "spinor")))
+            if mode not in MA35_MEDIA or mode == "SDRAM":
+                raise NuWriterError("Invalid MA35 Pack media")
+            output_name = args.output or document.get("output", directory / "pack.bin")
+            if not isinstance(output_name, (str, Path)) or not str(output_name).strip():
+                raise NuWriterError("MA35 Pack output must be a filename")
+            output = Path(output_name).resolve()
+            settings = {"RUN": {"chip": "ma35", "mode": mode, "pack": "yes", "pack_path": str(output)},
+                        mode: {"run": "program", "image_num": str(len(document["image"]))}}
+            native_types = {"data": 0, "tfa": 1, "uboot": 2, "linux": 3, "ddr": 4, "tee": 5, "dtb": 6}
+            kinds = []
+            for index, image in enumerate(document["image"]):
+                if not isinstance(image, dict) or not isinstance(image.get("file"), str):
+                    raise NuWriterError(f"MA35 Pack image {index} requires a file")
+                kind = image.get("type", 0)
+                kind = native_types.get(kind.lower()) if isinstance(kind, str) else kind
+                if (type(kind) is not int or kind not in range(7)
+                    or any(key in image for key in ("aes_key", "key_file", "aeskey", "ecdsakey"))):
+                    raise NuWriterError("MA35 Pack accepts prepared native image types 0..6; key conversion is not enabled")
+                source = Path(image["file"])
+                source = source if source.is_absolute() else directory / source
+                settings[mode].update({f"image{index}_type": "data", f"image{index}_path": str(source.resolve()),
+                                       f"image{index}_start_offset": str(cls.number(image.get("offset", "0"), "Pack offset"))})
+                kinds.append(kind)
+            config = RunConfig(path, root, settings=settings, chip="ma35")
+            for image, kind in zip(config.images, kinds):
+                image.parameters["ma35_type"] = kind
+            config.initialize = False
+            return config
+        if args.media or args.output:
+            raise NuWriterError("--media and --output require MA35 Pack generation")
+        arguments = args.write or args.read or args.erase or args.storage
+        mode = cls.media(arguments[0]) if arguments else "SDRAM"
+        if mode not in MA35_MEDIA:
+            raise NuWriterError(f"Unsupported MA35 media: {mode}")
+        if args.ddr and args.config:
+            raise NuWriterError("Specify the MA35 DDR binary as CONFIG or --ddr, not both")
+        ddr_name = args.ddr or args.config
+        if args.attach and not ddr_name:
+            raise NuWriterError("MA35 --attach requires a DDR .bin file")
+        settings = {"RUN": {"chip": "ma35", "mode": mode}, mode: {"run": "read"}}
+        if ddr_name:
+            settings["DDR"] = {"ddr": str(Path(ddr_name).resolve()) if Path(ddr_name).is_file() else str(ddr_name)}
+        values = settings[mode]
+        operation, byte_range, wire_option = "attach", None, 0
+        if args.write:
+            if len(arguments) not in {2, 3} or option not in {None, "verify", "execute"}:
+                raise NuWriterError("Use MA35 -w MEDIA START FILE or -w MEDIA PACK_FILE")
+            if args.type and args.type[0].lower() != "data":
+                raise NuWriterError("MA35 single-image writes accept prepared Data binaries; use native Pack types for metadata")
+            if args.exec_addr:
+                raise NuWriterError("MA35 writes use START directly; --exec-addr is a legacy Loader option")
+            if option == "execute" and mode != "SDRAM":
+                raise NuWriterError("MA35 execute is RAM-only")
+            wire_option = 2 if option == "execute" else 0
+            if mode == "SDRAM":
+                if len(arguments) != 3 or option == "verify":
+                    raise NuWriterError("Use MA35 -w ddr START FILE [-o execute]")
+                values.update(sdram_path=str(Path(arguments[2]).resolve()),
+                              exe_addr=str(cls.number(arguments[1], "RAM address")),
+                              option="run" if option == "execute" else "download")
+                operation = "download"
+            else:
+                packed = len(arguments) == 2
+                values.update(run="program_verify" if option == "verify" else "program", image_num="1",
+                              image0_type="pack" if packed else "data",
+                              image0_path=str(Path(arguments[-1]).resolve()),
+                              image0_start_offset="0" if packed else str(cls.number(arguments[1], "write start")))
+                operation = values["run"]
+        elif args.read:
+            if mode == "SDRAM" or len(arguments) not in {3, 4} or option not in {None, "withbad"}:
+                raise NuWriterError("Use MA35 -r MEDIA START LENGTH FILE or -r MEDIA all FILE")
+            if option == "withbad" and mode not in {"NAND", "SPINAND"}:
+                raise NuWriterError("MA35 withbad is supported only for NAND/SPI NAND reads")
+            if len(arguments) == 3 and arguments[1].lower() == "all":
+                byte_range = (0, None)
+            elif len(arguments) == 4:
+                byte_range = (cls.number(arguments[1], "read start"), cls.number(arguments[2], "read length"))
+                if byte_range[1] == 0:
+                    raise NuWriterError("MA35 read length must be nonzero")
+            else:
+                raise NuWriterError("Invalid MA35 read arguments")
+            operation, wire_option = "read", 1 if option == "withbad" else 0
+            values["read_path"] = str(Path(arguments[-1]).resolve())
+        elif args.erase:
+            if mode not in {"NAND", "SPINAND", "SPINOR"} or option not in {None, "scrub"}:
+                raise NuWriterError("MA35 erase supports NAND/SPI NAND/SPI NOR; scrub is explicitly destructive")
+            if option == "scrub" and mode not in {"NAND", "SPINAND"}:
+                raise NuWriterError("MA35 scrub requires NAND/SPI NAND")
+            if len(arguments) == 2 and arguments[1].lower() == "all":
+                byte_range = (0, 0)
+            elif len(arguments) == 3:
+                byte_range = (cls.number(arguments[1], "erase start"), cls.number(arguments[2], "erase length"))
+                if byte_range[1] == 0:
+                    raise NuWriterError("Use 'all' for MA35 erase-all")
+            else:
+                raise NuWriterError("Use MA35 -e MEDIA all or -e MEDIA START LENGTH")
+            operation, wire_option = "erase", 1 if option == "scrub" else 0
+        elif args.storage:
+            if mode not in {"SD", "SD1"} or len(arguments) != 2 or option not in {None, "eject"}:
+                raise NuWriterError("Use MA35 -s emmc|sd RESERVED_BYTES [-o eject]")
+            operation, wire_option = "msc", 6 if option == "eject" else 0
+            byte_range = (cls.number(arguments[1], "MSC reserved bytes"), 0)
+        elif not args.attach or option:
+            raise NuWriterError("MA35 requires --attach or a native read/write/erase/storage command")
+        if not args.write and (args.type or args.exec_addr):
+            raise NuWriterError("MA35 --type requires a Data write; --exec-addr is unsupported")
+        if args.flash_size and not (args.read and mode == "SPINOR" and byte_range[1] is None):
+            raise NuWriterError("MA35 --flash-size requires -r spinor all FILE")
+        config = RunConfig(None, root, settings=settings, chip="ma35")
+        config.operation, config.byte_range = operation, byte_range
+        config.initialize, config.compatible = args.attach, True
+        config.ma35_option = wire_option
+        config.flash_size = cls.number(args.flash_size, "SPI NOR capacity") if args.flash_size else None
+        return config
+
+    @classmethod
+    def preflight(cls, config):
+        config.user_info()
+        if config.initialize:
+            load_ddr(config.ddr(), config.profile)
+            load_xusb(config.xusb("xusb.bin"), config.profile)
+            cls.expected_pdid(config)
+        if config.operation == "attach":
+            return []
+        if config.mode == "SDRAM":
+            data = Path(config.text("SDRAM", "sdram_path")).read_bytes()
+            address = config.number("SDRAM", "exe_addr")
+            cls.request(address, len(data), cls.WRITE, getattr(config, "ma35_option", 0))
+            return data, address, config.text("SDRAM", "option") == "run", b"", 0
+        if config.byte_range is not None:
+            start, length = config.byte_range
+            cls.request(start, length or 0, cls.READ if config.operation == "read" else cls.ERASE)
+            unit = 4096 if config.mode == "SPINOR" else 512 if config.mode in {"SD", "SD1"} else 1
+            if start % unit or config.operation == "erase" and length and length % unit:
+                raise NuWriterError(f"MA35 {config.mode} range must align to {unit} bytes")
+            if config.operation == "read" and config.mode == "SPINOR" and length is None and not config.flash_size:
+                raise NuWriterError("MA35 SPI NOR read-all requires --flash-size BYTES")
+            if config.operation == "msc" and start % 512:
+                raise NuWriterError("MA35 MSC reserved bytes must align to 512")
+        prepared = []
+        for image in config.images:
+            data = image.path.read_bytes()
+            if image.kind == IMAGE_TYPES["pack"]:
+                cls.validate_pack(data)
+            else:
+                cls.request(image.offset, len(data), cls.WRITE)
+                if config.mode == "SPINOR" and image.offset % 4096 or config.mode in {"SD", "SD1"} and image.offset % 512:
+                    raise NuWriterError("MA35 image offset is not aligned to the selected media")
+            prepared.append(PreparedImage(image, data, len(data)))
+        return prepared
+
+    @classmethod
+    def validate_pack(cls, data):
+        images = cls.decode_pack(data)
+        if any(kind not in range(7) for start, kind, payload in images):
+            raise NuWriterError("Unsupported MA35 Pack image type; prepared native types 0..6 only")
+        return images
+
+    @classmethod
+    def request(cls, start, length, action, option=0):
+        if any(type(value) is not int or not 0 <= value <= 0xFFFFFFFFFFFFFFFF for value in (start, length)):
+            raise ValueError("MA35 addresses and lengths must be unsigned 64-bit integers")
+        if any(type(value) is not int or not 0 <= value <= 0xFFFFFFFF for value in (action, option)):
+            raise ValueError("MA35 action and option must be unsigned 32-bit integers")
+        if action not in {cls.LOAD, cls.WRITE, cls.ERASE, cls.READ, cls.MSC}:
+            raise ValueError("Unsupported MA35 command action")
+        if action in {cls.LOAD, cls.WRITE} and length == 0:
+            raise ValueError("MA35 write length must be nonzero")
+        if start + length > 0x10000000000000000:
+            raise ValueError("MA35 command exceeds its 64-bit address range")
+        return cls.REQUEST.pack(start, length, action, option)
+
+
+class Nuc990Protocol(NativePackProtocol):
+    WRITE = 1
+    ERASE = 2
+    READ = 3
+    EXECUTE = 2
+    REQUEST = struct.Struct("<4I")
+    INFO_PENDING = ("NUC990 storage operations are not enabled: the supplied host source declares a 76-byte "
+                    "INFO transfer but decodes 80 bytes. Confirm the matching XUSB firmware INFO layout first.")
+
+    @staticmethod
+    def load_ddr(path):
+        settings = bytearray()
+        selects_ddr = False
+        for line_number, line in enumerate(Path(path).read_text(encoding="utf-8-sig").splitlines(), 1):
+            line = line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            try:
+                address, value = (int(value.strip(), 0) for value in line.split("=", 1))
+                settings.extend(struct.pack("<II", address, value))
+            except (ValueError, struct.error) as error:
+                raise NuWriterError(f"Invalid NUC990 DDR setting at {path}:{line_number}") from error
+            selects_ddr |= address == NUC990_PROFILE.ddr_size_reg
+        if not selects_ddr or not 0 < len(settings) <= TRANSFER_SIZE:
+            raise NuWriterError("NUC990 DDR settings require register 0xB0002010 and at most 4096 bytes")
+        return bytes(settings)
+
+    @staticmethod
+    def load_firmware(path):
+        payload = Path(path).read_bytes()
+        if not payload or payload[:4] == b"WBZ\xa5":
+            raise NuWriterError("NUC990 requires the native raw xusb.bin, not a NUC980 firmware container")
+        return 0x01F00000, payload
+
+    @classmethod
+    def preflight(cls, config):
+        if config.operation == "format" or config.yes(config.mode, "using_format"):
+            raise NuWriterError("NUC990 SD formatting and partition records are not implemented")
+        if config.mode == "SDRAM":
+            if config.yes("SDRAM", "using_dtb") or config.ini.has_option("SDRAM", "bootargs"):
+                raise NuWriterError("NUC990 DTB/bootargs execution ABI is not verified; download a prepared RAM image")
+            prepared = [] if config.operation == "attach" else prepare_sdram(config)
+        else:
+            prepared = []
+            for image in config.images:
+                if image.kind not in {IMAGE_TYPES["data"], IMAGE_TYPES["pack"]} or image.execute:
+                    raise NuWriterError("NUC990 accepts prepared Data images or native Pack files; Loader/Environment conversion is unsupported")
+                item = prepare_image(config, image)
+                if image.kind == IMAGE_TYPES["pack"]:
+                    if config.pack or len(config.images) != 1:
+                        raise NuWriterError("A NUC990 Pack input must be the only image and cannot be nested")
+                    cls.validate_pack(item.data)
+                else:
+                    cls.request(image.offset, len(item.data), cls.WRITE)
+                prepared.append(item)
+            if config.operation in {"read", "erase"}:
+                if not config.compatible:
+                    raise NuWriterError("NUC990 read/erase requires the byte-based CLI syntax")
+                if config.byte_range is not None:
+                    start, length = config.byte_range
+                    cls.request(start, length or 0, cls.READ if config.operation == "read" else cls.ERASE)
+        if config.initialize and not config.pack:
+            load_ddr(config.ddr(), config.profile)
+            load_xusb(config.xusb("xusb.bin"), config.profile)
+        return prepared
+
+    @classmethod
+    def validate_pack(cls, data):
+        images = cls.decode_pack(data)
+        if any(kind != IMAGE_TYPES["data"] for start, kind, payload in images):
+            raise NuWriterError("NUC990 Pack currently supports prepared Data records only")
+        return images
+
+    @staticmethod
+    def request(start, length, action, option=0):
+        values = (start, length, action, option)
+        if any(type(value) is not int or not 0 <= value <= 0xFFFFFFFF for value in values):
+            raise ValueError("NUC990 command fields must be unsigned 32-bit integers")
+        if action not in {Nuc990Protocol.WRITE, Nuc990Protocol.ERASE, Nuc990Protocol.READ}:
+            raise ValueError("Unsupported NUC990 command action")
+        if action == Nuc990Protocol.WRITE and length == 0:
+            raise ValueError("NUC990 write length must be nonzero")
+        if start + length > 0x100000000:
+            raise ValueError("NUC990 command exceeds its 32-bit address range")
+        return Nuc990Protocol.REQUEST.pack(*values)
 
 def report_mass_progress(device, stage, status, detail=""):
     print("MP " + json.dumps({"device": device, "stage": stage, "status": status, "detail": detail}), flush=True)
@@ -173,8 +624,9 @@ class TransferProgress:
 
 
 class UsbTransport:
-    def __init__(self, device, timeout=10000, trace=False):
+    def __init__(self, device, timeout=10000, trace=False, out_endpoint=0x02):
         self.device = device
+        self.out_endpoint = out_endpoint
         self.timeout = timeout
         self.trace = trace
         self.trace_path = None
@@ -214,8 +666,8 @@ class UsbTransport:
             data_or_wLength=b"", timeout=self.timeout,
         )
         self.log("CONTROL OUT completed")
-        self.log("BULK OUT endpoint=0x02 length=%d", len(data), data=data)
-        written = self.device.write(0x02, data, timeout=self.timeout)
+        self.log("BULK OUT endpoint=0x%02x length=%d", self.out_endpoint, len(data), data=data)
+        written = self.device.write(self.out_endpoint, data, timeout=self.timeout)
         self.log("BULK OUT completed length=%d", written)
         if written != len(data):
             raise NuWriterError(f"Short USB write: {written}/{len(data)}")
@@ -264,6 +716,12 @@ class UsbTransport:
                     f"expected ACK byte=0x{value:02x}, last reply={last_reply})"
                 )
 
+    def set_raw_media(self, media):
+        self.log("CONTROL OUT request=0xb0 value=0x%04x index=0 length=0", media)
+        self.device.ctrl_transfer(0x40, 0xB0, wValue=media, wIndex=0,
+                                  data_or_wLength=b"", timeout=self.timeout)
+        self.log("CONTROL OUT completed")
+
     def send_chunks(self, data):
         with TransferProgress("Download", len(data)) as progress:
             for offset in range(0, len(data), TRANSFER_SIZE):
@@ -309,7 +767,7 @@ class RunConfig:
             if chip is not None and declared_chip != chip.strip().lower():
                 raise NuWriterError(f"--chip {chip} conflicts with configuration chip {declared_chip}")
         if chip is None:
-            raise NuWriterError("Target chip must be specified with --chip {nuc970,nuc980,nuc990}")
+            raise NuWriterError("Target chip must be specified with --chip {nuc970,nuc980,nuc990,ma35}")
         self.profile = get_chip_profile(chip)
         self.chip = self.profile.name
         self.resource_dir = Path(resource_dir) if resource_dir else Path(__file__).resolve().parent
@@ -382,8 +840,8 @@ class RunConfig:
             if not text.isdecimal():
                 raise NuWriterError(f"Invalid [{section}] {key}: {text}") from None
             value = int(text, 10)
-        if not 0 <= value <= 0xFFFFFFFF:
-            raise NuWriterError(f"[{section}] {key} is outside the 32-bit unsigned range")
+        if not 0 <= value < 1 << self.profile.address_bits:
+            raise NuWriterError(f"[{section}] {key} is outside the {self.profile.address_bits}-bit unsigned range")
         return value
 
     def yes(self, section, key):
@@ -432,6 +890,10 @@ class RunConfig:
         return path
 
     def user_info(self):
+        if self.chip == "ma35":
+            return Ma35Protocol.user_info(self)
+        if self.profile.info_struct is None:
+            raise NuWriterError(Nuc990Protocol.INFO_PENDING)
         values = dict.fromkeys(self.profile.info_fields, 0)
         values.update(nand_block_count=1024, nand_page_per_block=64, emmc_reserved=1000)
         if self.mode == "NAND":
@@ -463,6 +925,10 @@ class RunConfig:
 def load_ddr(path, profile=NUC980_PROFILE):
     if isinstance(profile, str):
         profile = get_chip_profile(profile)
+    if profile.name == "ma35":
+        return Ma35Protocol.load_ddr(path), "xusb.bin"
+    if profile.name == "nuc990":
+        return Nuc990Protocol.load_ddr(path), "xusb.bin"
     data = bytearray()
     xusb_name = None
     saw_other_chip = False
@@ -534,6 +1000,8 @@ def ddr_input_path(config, filename=None):
 
 
 def formatted_ddr(config, filename=None):
+    if config.chip in {"nuc990", "ma35"}:
+        raise NuWriterError(f"{config.profile.display_name} requires its native boot-header converter, not NUC980 Loader formatting")
     path = ddr_input_path(config, filename)
     data, name = load_ddr(path, config.profile)
     result = struct.pack("<II", 0xAA55AA55, len(data) // 8) + data
@@ -991,6 +1459,8 @@ def prepare_sdram(config):
 
 
 def loader_header(config, prepared):
+    if config.profile.boot_header_size == 0:
+        raise NuWriterError(f"{config.profile.display_name} native boot-header conversion is not implemented")
     if config.profile.boot_header_size == 16:
         try:
             return struct.pack("<4sIII", b" TVN", prepared.image.execute,
@@ -1014,6 +1484,14 @@ def loader_header(config, prepared):
 
 
 def build_pack(config, prepared_images):
+    if config.chip == "ma35":
+        return Ma35Protocol.encode_pack((item.image.offset, item.image.parameters.get("ma35_type", 0), item.data)
+                                        for item in prepared_images)
+    if config.chip == "nuc990":
+        if any(item.image.kind != IMAGE_TYPES["data"] or item.image.execute for item in prepared_images):
+            raise NuWriterError("NUC990 Pack generation accepts prepared Data images only")
+        return Nuc990Protocol.encode_pack((item.image.offset, item.image.kind, item.data)
+                                          for item in prepared_images)
     if any(prepared.image.kind == 3 and prepared.image.parameters.get("role") != "partition" for prepared in prepared_images):
         raise NuWriterError("Nested pack images are not supported")
     pad_len = config.profile.boot_header_size
@@ -1050,6 +1528,12 @@ def build_pack(config, prepared_images):
 def parse_pack(data, profile=NUC980_PROFILE):
     if isinstance(profile, str):
         profile = get_chip_profile(profile)
+    if profile.name == "ma35":
+        return [(Ma35Protocol.PACK_CHILD.pack(len(payload), start, kind, 0xFFFFFFFF), payload, kind)
+                for start, kind, payload in Ma35Protocol.decode_pack(data)]
+    if profile.name == "nuc990":
+        return [(Nuc990Protocol.PACK_CHILD.pack(len(payload), start, kind, 0xFFFFFFFF), payload, kind)
+                for start, kind, payload in Nuc990Protocol.decode_pack(data)]
     if len(data) < 16:
         raise NuWriterError("Pack header is truncated")
     action, allocation_length, count, reserved = struct.unpack_from("<4I", data)
@@ -1074,6 +1558,12 @@ def parse_pack(data, profile=NUC980_PROFILE):
 
 
 def validate_pack(config, data):
+    if config.chip == "ma35":
+        Ma35Protocol.validate_pack(data)
+        return parse_pack(data, config.profile)
+    if config.chip == "nuc990":
+        Nuc990Protocol.validate_pack(data)
+        return parse_pack(data, config.profile)
     children = parse_pack(data, config.profile)
     hdr = config.profile.boot_header_size
     expected_ddr = None
@@ -1112,7 +1602,13 @@ def validate_pack(config, data):
     return children
 
 
-def load_xusb(path):
+def load_xusb(path, profile=NUC980_PROFILE):
+    if isinstance(profile, str):
+        profile = get_chip_profile(profile)
+    if profile.name == "ma35":
+        return Ma35Protocol.load_firmware(path)
+    if profile.name == "nuc990":
+        return Nuc990Protocol.load_firmware(path)
     image = Path(path).read_bytes()
     if len(image) <= 16:
         raise NuWriterError(f"XUSB image is truncated: {path}")
@@ -1123,6 +1619,10 @@ def load_xusb(path):
 
 
 def preflight(config):
+    if config.chip == "ma35":
+        return Ma35Protocol.preflight(config)
+    if config.chip == "nuc990":
+        return Nuc990Protocol.preflight(config)
     config.user_info()
     if config.compatible and config.byte_range is not None:
         start, length = config.byte_range
@@ -1290,12 +1790,13 @@ def select_devices(devices, all_devices=False, selection=None):
 
 
 class UsbSession:
-    def __init__(self, device, timeout, trace=False):
+    def __init__(self, device, timeout, trace=False, profile=NUC980_PROFILE):
         configure_libusb_path()
         self.core = importlib.import_module("usb.core")
         self.util = importlib.import_module("usb.util")
         self.timeout = timeout
         self.trace = trace
+        self.profile = profile
         self.identity = self.device_identity(device)
         self.device = None
         self.detached = False
@@ -1324,13 +1825,13 @@ class UsbSession:
                 configuration = device.get_active_configuration()
             interface = configuration[(0, 0)]
             endpoints = {endpoint.bEndpointAddress for endpoint in interface}
-            if not {0x02, 0x81}.issubset(endpoints):
-                raise NuWriterError("USB endpoints do not match NUC980; refusing to send its protocol")
+            if not {self.profile.out_endpoint, 0x81}.issubset(endpoints):
+                raise NuWriterError(f"USB endpoints do not match {self.profile.display_name}; refusing to send its protocol")
             self.util.claim_interface(device, 0)
         except Exception:
             self.close()
             raise
-        self.transport = UsbTransport(device, self.timeout, trace=self.trace)
+        self.transport = UsbTransport(device, self.timeout, trace=self.trace, out_endpoint=self.profile.out_endpoint)
         return self.transport
 
     def close(self):
@@ -1367,6 +1868,8 @@ class UsbSession:
 
 class NucWriter:
     def __init__(self, config, transport, reconnect=None, operation_timeout=300000):
+        if config.profile.name not in {"nuc970", "nuc980"}:
+            raise NuWriterError(f"{config.profile.display_name} requires create_writer() and its native protocol, not the NUC980 Writer")
         self.config = config
         self.transport = transport
         self.reconnect = reconnect
@@ -1389,6 +1892,8 @@ class NucWriter:
 
     def get_info(self):
         profile = self.config.profile
+        if profile.info_struct is None:
+            raise NuWriterError(Nuc990Protocol.INFO_PENDING)
         self.transport.set_type(10)
         self.transport.write(self.config.user_info())
         self.info = dict(zip(profile.info_fields, profile.info_struct.unpack(self.transport.read(profile.info_struct.size))))
@@ -1816,6 +2321,247 @@ class NucWriter:
 Nuc980Writer = NucWriter
 
 
+class Nuc990Writer:
+    def __init__(self, config, transport, reconnect=None, operation_timeout=300000):
+        self.config = config
+        self.transport = transport
+        self.reconnect = reconnect
+        self.operation_timeout = operation_timeout
+
+    def attach(self):
+        data, filename = load_ddr(self.config.ddr(), self.config.profile)
+        address, firmware = load_xusb(self.config.xusb(filename), self.config.profile)
+        self.transport.write(struct.pack("<II", len(data), 0xBC000000))
+        self.transport.write(data)
+        self.transport.expect(len(data))
+        self.transport.expect(ACK)
+        self.transport.write(struct.pack("<II", len(firmware), address))
+        with TransferProgress("NUC990 XUSB", len(firmware)) as progress:
+            for offset in range(0, len(firmware), TRANSFER_SIZE):
+                chunk = firmware[offset:offset + TRANSFER_SIZE]
+                self.transport.write(chunk)
+                acknowledgement = self.transport.read_word()
+                if offset + len(chunk) < len(firmware) and acknowledgement != len(chunk):
+                    raise NuWriterError(f"NUC990 XUSB chunk ACK mismatch at offset 0x{offset:x}")
+                progress.update(offset + len(chunk))
+            progress.complete()
+        if self.reconnect:
+            self.transport = self.reconnect()
+        return self.get_info()
+
+    def get_info(self):
+        if self.config.mode != "SDRAM":
+            raise NuWriterError(Nuc990Protocol.INFO_PENDING)
+        return {}
+
+    def run(self, prepared):
+        if self.config.mode != "SDRAM":
+            raise NuWriterError(Nuc990Protocol.INFO_PENDING)
+        if self.config.operation == "attach":
+            return
+        data, address, execute, dtb_data, dtb_address = prepared
+        if dtb_data:
+            raise NuWriterError("NUC990 DTB execution ABI is not verified")
+        self.transport.set_raw_media(NUC990_MEDIA["SDRAM"])
+        option = Nuc990Protocol.EXECUTE if execute else 0
+        self.transport.write(Nuc990Protocol.request(address, len(data), Nuc990Protocol.WRITE, option))
+        self.transport.expect(ACK)
+        self.transport.send_chunks(data)
+        self.transport.read_word()
+
+
+class Ma35Writer:
+    def __init__(self, config, transport, reconnect=None, operation_timeout=300000):
+        self.config = config
+        self.transport = transport
+        self.reconnect = reconnect
+        self.operation_timeout = operation_timeout
+        self.info = {}
+
+    def attach(self):
+        data, filename = load_ddr(self.config.ddr(), self.config.profile)
+        address, firmware = load_xusb(self.config.xusb(filename), self.config.profile)
+        self.transport.write(struct.pack("<II", len(data), 0x28030000))
+        self.transport.write(data)
+        self.transport.expect(len(data))
+        self.transport.expect(ACK)
+        self.transport.write(struct.pack("<II", len(firmware), address))
+        with TransferProgress("MA35 XUSB", len(firmware)) as progress:
+            for offset in range(0, len(firmware), TRANSFER_SIZE):
+                chunk = firmware[offset:offset + TRANSFER_SIZE]
+                self.transport.write(chunk)
+                if offset + len(chunk) < len(firmware):
+                    self.transport.expect(len(chunk))
+                progress.update(offset + len(chunk))
+            progress.complete()
+        if self.reconnect:
+            self.transport = self.reconnect()
+        return self.get_info()
+
+    def get_info(self):
+        if not self.config.initialize and (
+            self.config.operation == "msc"
+            or (self.config.mode == "SDRAM" and self.config.operation == "download")
+        ):
+            return {}
+        self.transport.set_raw_media(5)
+        self.transport.write(self.config.user_info())
+        self.info = dict(zip(MA35_INFO_FIELDS, MA35_INFO_STRUCT.unpack(self.transport.read(MA35_INFO_STRUCT.size))))
+        self.transport.read_word()
+        expected = Ma35Protocol.expected_pdid(self.config) if self.config.ini.has_option("DDR", "ddr") else None
+        actual = self.info["pdid"]
+        if expected not in {None, 0} and actual != 0 and expected != actual:
+            raise NuWriterError(f"MA35 DDR/PDID mismatch: selected image expects {expected}, device reports {actual}")
+        if actual == 0:
+            print("MA35 PDID is zero; silicon identity is not verified", flush=True)
+        elif expected is None:
+            print(f"MA35 PDID={actual}; no selected DDR mapping to compare", flush=True)
+        return self.info
+
+    def block_size(self):
+        mode = self.config.mode
+        if mode in {"NAND", "SPINAND"}:
+            prefix = "nand" if mode == "NAND" else "spinand"
+            size = self.info.get(prefix + "_page_size", 0) * self.info.get(prefix + "_page_per_block", 0)
+            if not size:
+                raise NuWriterError("MA35 device did not report usable NAND geometry")
+            return size
+        return 512 if mode in {"SD", "SD1"} else 4096
+
+    def capacity(self, with_spare=False):
+        mode = self.config.mode
+        if mode in {"SD", "SD1"}:
+            return self.info.get("emmc_blocks" if mode == "SD" else "sd_blocks", 0) * 512
+        if mode in {"NAND", "SPINAND"}:
+            prefix = "nand" if mode == "NAND" else "spinand"
+            page = self.info.get(prefix + "_page_size", 0)
+            if with_spare:
+                page += self.info.get(prefix + "_spare_size", 0)
+            return page * self.info.get(prefix + "_page_per_block", 0) * self.info.get(prefix + "_block_count", 0)
+        return self.config.flash_size or 0
+
+    def command(self, start, length, action, option=0):
+        stage = "media selection"
+        try:
+            self.transport.set_raw_media(MA35_MEDIA[self.config.mode])
+            stage = "24-byte header transmission"
+            self.transport.write(Ma35Protocol.request(start, length, action, option))
+            stage = "header acknowledgement"
+            self.transport.expect(ACK)
+        except (OSError, NuWriterError) as error:
+            raise NuWriterError(f"MA35 {self.config.mode} command at 0x{start:x} "
+                                f"(length={length}, action={action}, option={option}): {stage} failed: {error}") from error
+
+    def validate_range(self, start, length, aligned=False):
+        Ma35Protocol.request(start, length, Ma35Protocol.READ)
+        unit = self.block_size()
+        if start % unit or aligned and length % unit:
+            raise NuWriterError(f"MA35 {self.config.mode} range must align to {unit} bytes")
+        capacity = self.capacity()
+        if capacity and start + length > capacity:
+            raise NuWriterError("MA35 range exceeds reported/configured storage capacity")
+
+    def receive(self, length):
+        remaining = length
+        deadline = time.monotonic() + self.operation_timeout / 1000
+        while remaining:
+            timeout = min(self.transport.timeout, max(1, int((deadline - time.monotonic()) * 1000)))
+            if time.monotonic() >= deadline:
+                raise NuWriterError("MA35 read/verify operation timed out")
+            count = self.transport.read_word(timeout=timeout)
+            if not 0 < count <= 65535:
+                raise NuWriterError(f"Invalid MA35 read transfer length: {count}")
+            if count > remaining and self.config.mode not in {"SD", "SD1"}:
+                raise NuWriterError("MA35 read transfer exceeds the requested remaining length")
+            data = self.transport.read(count, timeout=timeout)
+            self.transport.write(struct.pack("<I", count))
+            valid = min(count, remaining)
+            remaining -= valid
+            yield data[:valid]
+
+    def program(self, start, data, option=0):
+        if self.config.mode != "SDRAM":
+            self.validate_range(start, len(data))
+        else:
+            print(f"MA35 SDRAM download: {len(data)} bytes at 0x{start:x}, execute={option == Ma35Protocol.EXECUTE}", flush=True)
+        self.command(start, len(data), Ma35Protocol.WRITE, option)
+        stage = "data transfer"
+        try:
+            self.transport.send_chunks(data)
+            stage = "completion acknowledgement"
+            self.transport.read_word()
+        except (OSError, NuWriterError) as error:
+            raise NuWriterError(f"MA35 {self.config.mode} write at 0x{start:x} "
+                                f"(length={len(data)}, option={option}): {stage} failed: {error}") from error
+        if self.config.operation == "program_verify":
+            self.command(start, len(data), Ma35Protocol.READ)
+            offset = 0
+            for actual in self.receive(len(data)):
+                if actual != data[offset:offset + len(actual)]:
+                    raise NuWriterError(f"MA35 verification failed at image offset 0x{offset:x}")
+                offset += len(actual)
+
+    def read_flash(self):
+        start, length = self.config.byte_range
+        option = getattr(self.config, "ma35_option", 0)
+        if length is None:
+            length = self.capacity(with_spare=option == 1)
+            if not length:
+                raise NuWriterError("MA35 read-all requires reported capacity; SPI NOR also requires --flash-size")
+        if option != 1:
+            self.validate_range(start, length)
+        else:
+            self.validate_range(start, 0)
+        self.command(start, 0 if self.config.byte_range[1] is None else length, Ma35Protocol.READ, option)
+        with Path(self.config.text(self.config.mode, "read_path")).open("wb") as stream:
+            for data in self.receive(length):
+                stream.write(data)
+
+    def erase(self):
+        start, length = self.config.byte_range
+        self.validate_range(start, length, aligned=True)
+        self.command(start, length, Ma35Protocol.ERASE, getattr(self.config, "ma35_option", 0))
+        deadline = time.monotonic() + self.operation_timeout / 1000
+        while time.monotonic() < deadline:
+            timeout = min(self.transport.timeout, max(1, int((deadline - time.monotonic()) * 1000)))
+            status = self.transport.read_word(timeout=timeout)
+            if status > 100:
+                raise NuWriterError(f"MA35 erase failed: status 0x{status:08x}")
+            print(f"MA35 erase progress: {status}%", flush=True)
+            if status == 100:
+                return
+        raise NuWriterError("MA35 erase operation timed out")
+
+    def run(self, prepared):
+        operation = self.config.operation
+        if operation == "attach":
+            return
+        if operation == "msc":
+            self.command(self.config.byte_range[0], 0, Ma35Protocol.MSC, getattr(self.config, "ma35_option", 0))
+        elif self.config.mode == "SDRAM":
+            data, address, execute, dtb_data, dtb_address = prepared
+            self.program(address, data, Ma35Protocol.EXECUTE if execute else 0)
+        elif operation == "read":
+            self.read_flash()
+        elif operation == "erase":
+            self.erase()
+        else:
+            for image in prepared:
+                if image.image.kind == IMAGE_TYPES["pack"]:
+                    records = Ma35Protocol.validate_pack(image.data)
+                    for start, kind, payload in records:
+                        self.validate_range(start, len(payload))
+                    for start, kind, payload in records:
+                        self.program(start, payload, kind)
+                else:
+                    self.program(image.image.offset, image.data, getattr(self.config, "ma35_option", 0))
+
+
+def create_writer(config, transport, reconnect=None, operation_timeout=300000):
+    writers = {"nuc970": NucWriter, "nuc980": NucWriter, "nuc990": Nuc990Writer, "ma35": Ma35Writer}
+    return writers[config.profile.name](config, transport, reconnect, operation_timeout)
+
+
 def cli_number(value, label):
     try:
         number = value if type(value) is int else int(value, 0)
@@ -1828,6 +2574,9 @@ def cli_number(value, label):
 
 def pack_config_from_arguments(args, document=None):
     profile = get_chip_profile(args.chip)
+    if profile.name == "ma35":
+        native = dict(vars(args), convert=False, pack=True, dtb=None, dtb_addr=None, bootargs=None)
+        return Ma35Protocol.config_from_arguments(argparse.Namespace(**native), document=document)
     if not args.config and document is None:
         raise NuWriterError(f"--pack requires a {profile.display_name} INI or JSON configuration")
     if (args.attach or args.massproduct or args.device or args.option or args.type or args.exec_addr or args.flash_size
@@ -2040,7 +2789,7 @@ def pack_output_path(config):
 
 def create_pack_file(images, output_path, media=DEV_SPINAND, ddr_ini=None, storage=None, resource_dir=None, chip=None):
     if chip is None:
-        raise NuWriterError("create_pack_file requires explicit chip='nuc970', chip='nuc980' or chip='nuc990'")
+        raise NuWriterError("create_pack_file requires an explicit chip: nuc970, nuc980, nuc990 or ma35")
     args = argparse.Namespace(config=None, chip=chip, attach=False, massproduct=False, device=None, option=None,
                               type=None, exec_addr=None, flash_size=None, aes_key=None,
                               mtp_option=None, mtp_mode=None, mtp_disable_encrypt=False, mtp_lock=False,
@@ -2066,6 +2815,8 @@ def create_pack_file(images, output_path, media=DEV_SPINAND, ddr_ini=None, stora
 
 def config_from_arguments(args):
     profile = get_chip_profile(args.chip)
+    if profile.name == "ma35":
+        return Ma35Protocol.config_from_arguments(args)
     if (args.dtb is None) != (args.dtb_addr is None):
         raise NuWriterError("--dtb and --dtb-addr must be supplied together")
     if args.dtb is not None and not args.write:
@@ -2073,7 +2824,7 @@ def config_from_arguments(args):
     if args.bootargs is not None and args.dtb is None:
         raise NuWriterError("--bootargs requires --dtb and --dtb-addr")
     if args.convert or args.storage:
-        raise NuWriterError("MA35 convert/MSC operations are not supported by this backend")
+        raise NuWriterError("Image conversion/MSC is not available for the selected series")
     if args.pack:
         return pack_config_from_arguments(args)
     if args.media or args.output:
@@ -2094,7 +2845,7 @@ def config_from_arguments(args):
             config.all_devices = True
         return config
     arguments = args.write or args.read or args.erase
-    aliases = {"DDR": "SDRAM", "SRAM": "SDRAM", "EMMC": "SD"}
+    aliases = {"DDR": "SDRAM", "SRAM": "SDRAM", "EMMC": "SD", "SDH0": "SD", "SDH1": "SD1"}
     media = arguments[0].upper() if arguments else "SDRAM"
     mode = aliases.get(media, media)
     if mode not in profile.media:
@@ -2264,6 +3015,12 @@ def _api_option_arguments(option, write=False):
     raise NuWriterError(f"Unsupported option for this NuWriter API operation: {option}")
 
 
+def _api_number(value, label, chip):
+    if chip is not None and get_chip_profile(chip).name == "ma35":
+        return Ma35Protocol.number(value, label)
+    return cli_number(value, label)
+
+
 def _run_api(arguments, **settings):
     arguments = list(arguments)
     flags = {"chip": "--chip", "ddr": "--ddr", "device": "--device", "resource_dir": "--resource-dir",
@@ -2277,7 +3034,7 @@ def _run_api(arguments, **settings):
     if set(settings) - allowed:
         raise NuWriterError(f"Unknown API settings: {', '.join(sorted(set(settings) - allowed))}")
     if settings.get("chip") is None:
-        raise NuWriterError("Explicit chip='nuc970', chip='nuc980' or chip='nuc990' is required")
+        raise NuWriterError("An explicit chip is required: nuc970, nuc980, nuc990 or ma35")
     if settings.get("initialize") and "-a" not in arguments:
         arguments.append("-a")
     if settings.get("check"):
@@ -2316,12 +3073,13 @@ def do_attach(ini_file_name, option=OPT_NONE, **settings):
 
 
 def do_img_program(media, start, image_file_name, option=OPT_NONE, **settings):
-    arguments = ["-w", _api_media_name(media), hex(cli_number(start, "write start")), str(image_file_name)]
+    arguments = ["-w", _api_media_name(media), hex(_api_number(start, "write start", settings.get("chip"))), str(image_file_name)]
     return _run_api(arguments + _api_option_arguments(option, write=True), **settings)
 
 
 def do_img_read(media, start, out_file_name, length=1, option=OPT_NONE, **settings):
-    start, length = cli_number(start, "read start"), cli_number(length, "read length")
+    start = _api_number(start, "read start", settings.get("chip"))
+    length = _api_number(length, "read length", settings.get("chip"))
     if length == 0 and start != 0:
         raise NuWriterError("Read-all requires start=0")
     arguments = ["-r", _api_media_name(media)]
@@ -2330,7 +3088,8 @@ def do_img_read(media, start, out_file_name, length=1, option=OPT_NONE, **settin
 
 
 def do_img_erase(media, start, length=0, option=OPT_NONE, **settings):
-    start, length = cli_number(start, "erase start"), cli_number(length, "erase length")
+    start = _api_number(start, "erase start", settings.get("chip"))
+    length = _api_number(length, "erase length", settings.get("chip"))
     if length == 0 and start != 0:
         raise NuWriterError("Erase-all requires start=0")
     arguments = ["-e", _api_media_name(media)]
@@ -2374,7 +3133,7 @@ def main(argv=None):
                 return reset_main()
             finally:
                 sys.argv = previous
-    parser = argparse.ArgumentParser(description="NUC980 / NUC970 / NUC990 NuWriter Python command tool")
+    parser = argparse.ArgumentParser(description="NUC980 / NUC970 / NUC990 / MA35 NuWriter Python command tool")
     parser.add_argument("config", nargs="?", help="Pack/configuration file, or DDR settings with --attach")
     parser.add_argument("--chip", choices=tuple(CHIP_PROFILES),
                         help="Target chip family (required for all operations)")
@@ -2398,8 +3157,8 @@ def main(argv=None):
     operations.add_argument("-r", "--read", nargs="+", help="MEDIA START LENGTH FILE, or MEDIA all FILE (bytes)")
     operations.add_argument("-e", "--erase", nargs="+", help="MEDIA START LENGTH, or MEDIA all (bytes)")
     operations.add_argument("-p", "--pack", action="store_true", help="Generate a pack image from CONFIG (INI or JSON)")
-    operations.add_argument("-c", "--convert", action="store_true", help="Unsupported MA35 operation")
-    operations.add_argument("-s", "--storage", nargs="+", help="Unsupported MA35 MSC operation")
+    operations.add_argument("-c", "--convert", action="store_true", help="Image conversion (not enabled in this integration stage)")
+    operations.add_argument("-s", "--storage", nargs="+", help="MA35: emmc|sd RESERVED_BYTES [-o eject] for USB mass storage")
     operations.add_argument("-v", "--version", action="store_true", help="Show Python port version")
     parser.add_argument("--media", help="Pack media (required for JSON without mode)")
     parser.add_argument("--output", type=Path, help="Pack output filename")
@@ -2422,7 +3181,7 @@ def main(argv=None):
                 or args.list or args.dtb or args.dtb_addr or args.bootargs is not None or args.aes_key
                 or args.mtp_option or args.mtp_mode or args.mtp_disable_encrypt or args.mtp_lock):
             parser.error("--version cannot be combined with operation options")
-        print(f"NUC980/NUC970/NUC990 NuWriter Python {__version__}")
+        print(f"NUC980/NUC970/NUC990/MA35 NuWriter Python {__version__}")
         return 0
     if args.list and any((args.chip, args.attach, args.write, args.read, args.erase, args.pack, args.convert,
                           args.storage, args.config, args.option, args.type, args.massproduct,
@@ -2433,7 +3192,7 @@ def main(argv=None):
     if not args.list and not any((args.config, args.ddr, args.write, args.read, args.erase, args.pack, args.convert, args.storage)):
         parser.error("A configuration file is required unless --list is used")
     if not args.list and not args.chip:
-        parser.error("--chip {nuc970,nuc980,nuc990} is required for all operations")
+        parser.error("--chip {nuc970,nuc980,nuc990,ma35} is required for all operations")
     try:
         if args.list:
             devices = discover_devices()
@@ -2457,6 +3216,8 @@ def main(argv=None):
             return 0
         if config.pack:
             return 0
+        if config.chip == "nuc990" and config.mode != "SDRAM":
+            raise NuWriterError(Nuc990Protocol.INFO_PENDING)
         if config.initialize:
             run_pre_attach_hook()
         devices = select_devices(discover_devices(), config.all_devices, args.device)
@@ -2470,10 +3231,19 @@ def main(argv=None):
             if mass_pack:
                 report_mass_progress(identity, "Prepare", "Pending")
             try:
-                session = UsbSession(device, args.timeout, trace=args.trace_usb)
-                writer = NucWriter(config, session.transport, session.reconnect, args.operation_timeout)
+                session = (UsbSession(device, args.timeout, trace=args.trace_usb, profile=config.profile)
+                           if config.chip == "ma35" else UsbSession(device, args.timeout, trace=args.trace_usb))
+                writer = create_writer(config, session.transport, session.reconnect, args.operation_timeout)
                 info = writer.attach() if config.initialize else writer.get_info()
-                if config.chip == "nuc970":
+                if config.chip == "ma35":
+                    if info:
+                        print(f"MA35 PDID: {info['pdid']}; NAND page size: {info['nand_page_size']}; "
+                              f"eMMC sectors: {info['emmc_blocks']}; SD sectors: {info['sd_blocks']}")
+                    else:
+                        print(f"MA35 {config.operation}: storage INFO query skipped")
+                elif config.chip == "nuc990":
+                    print("NUC990 native protocol; storage INFO query is disabled pending firmware layout confirmation")
+                elif config.chip == "nuc970":
                     print(f"NAND page size: {info['nand_page_size']}; SPI ID: 0x{info['spi_id']:06x}; "
                           f"SD sectors: {info['emmc_blocks']}; MTP count: {info['mtp_number']}")
                 else:
@@ -2482,7 +3252,12 @@ def main(argv=None):
                     writer.run_mass_pack(prepared[0], identity)
                 else:
                     writer.run(prepared)
-                print("Passed")
+                if config.chip == "ma35" and config.operation == "msc":
+                    media = "eMMC" if config.mode == "SD" else "SD"
+                    action = "eject" if getattr(config, "ma35_option", 0) == 6 else "export"
+                    print(f"MA35 {media} MSC {action} request acknowledged; host disk state is not verified.")
+                else:
+                    print("Passed")
             except (NuWriterError, OSError, ValueError, ImportError, struct.error) as error:
                 if not mass_pack:
                     raise

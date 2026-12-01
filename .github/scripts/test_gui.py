@@ -16,11 +16,31 @@ backend = import_module("backend")
 
 
 class CommandTests(unittest.TestCase):
-    def test_nuc990_commands_keep_series_identity_and_nuc980_media(self):
+    def test_ma35_commands_preserve_native_media_and_64_bit_fields(self):
+        target = backend.Target(str(self.ddr), chip="ma35")
+        image = backend.ImageEntry(str(self.image), offset="0x100000000", execute="unused")
+        command = backend.program(target, "SPI NOR", image, verify=True)
+        self.assertIn("0x100000000", command.arguments)
+        self.assertNotIn("--exec-addr", command.arguments)
+        self.assertIn("0x100000000", backend.read(target, "eMMC", self.root / "read.bin", start="0x100000000").arguments)
+        self.assertIn("0x100000000", backend.erase(target, "SPI NOR", start="0x100000000", all_flash=False).arguments)
+        self.assertIn("0x100000000", backend.download(target, self.image, "0x100000000").arguments)
+        self.assertEqual(backend.storage(target, "eMMC", "0x200").arguments[:3], ["-s", "emmc", "0x200"])
+        self.assertEqual(backend.storage(target, "SD", eject=True).arguments[:5], ["-s", "sd", "0x0", "-o", "eject"])
+        with self.assertRaises(ValueError):
+            backend.storage(self.target, "eMMC")
+        with self.assertRaises(ValueError):
+            backend.storage(target, "eMMC", "0x1")
+        with self.assertRaises(ValueError):
+            backend.program(self.target, "SPI NOR", image)
+        with self.assertRaises(ValueError):
+            backend.pack_document({"chip": "nuc980", "image": []}, "eMMC", chip="ma35")
+
+    def test_nuc990_commands_keep_native_series_and_media(self):
         target = backend.Target(str(self.ddr), chip="NUC990")
         commands = [backend.attach(target), backend.download(target, self.image, "0x8000", False),
                     backend.read(target, "SPI NAND", self.root / "read.bin"), backend.erase(target, "SPI NAND")]
-        for media in backend.CHIP_PACK_MEDIA["nuc980"]:
+        for media in backend.CHIP_PACK_MEDIA["nuc990"]:
             commands.append(backend.program(target, media, backend.ImageEntry(str(self.image)), verify=True))
         config = self.root / "pack.json"
         config.write_text('{"chip": "nuc990", "image": []}', encoding="ascii")
@@ -28,15 +48,16 @@ class CommandTests(unittest.TestCase):
         for command in commands:
             with self.subTest(command=command.arguments):
                 self.assertEqual(command.arguments[command.arguments.index("--chip") + 1], "nuc990")
-        self.assertEqual(backend.CHIP_MEDIA["nuc990"], backend.CHIP_MEDIA["nuc980"])
-        self.assertEqual(backend.CHIP_PACK_MEDIA["nuc990"], backend.CHIP_PACK_MEDIA["nuc980"])
+        self.assertIn("SDH0", backend.CHIP_MEDIA["nuc990"])
+        self.assertIn("SDH1", backend.CHIP_MEDIA["nuc990"])
+        self.assertNotIn("Mass Production", backend.CHIP_MEDIA["nuc990"])
         with self.assertRaises(ValueError):
             backend.mtp_program(target, str(self.image), "AES", "SPI NOR")
         with self.assertRaises(ValueError):
             backend.program(target, "SPI NOR", backend.ImageEntry(str(self.image), aes_key=str(self.image)))
         with self.assertRaises(ValueError):
-            backend.protect_pack_inputs({"ddr": "COMING_SOON.ini", "image": []}, self.root,
-                                       backend.ROOT / "sys_cfg" / "nuc990" / "COMING_SOON.ini")
+            backend.protect_pack_inputs({"ddr": "NUC990.ini", "image": []}, self.root,
+                                       backend.ROOT / "sys_cfg" / "nuc990" / "NUC990.ini")
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="nuwriter gui ! ")
@@ -1830,33 +1851,56 @@ class QtTests(unittest.TestCase):
         self.assertIsNone(window.console_window)
         self.assertFalse(window.runner.busy)
 
-    def test_choose_type_is_25_percent_wider_and_ddr_uses_remaining_space(self):
+    def test_choose_type_tabs_switch_pages_and_fit_compact_windows(self):
         window = self.window()
         window.show()
         self.application.processEvents()
+        self.assertIsInstance(window.media, app.QTabBar)
+        self.assertNotIsInstance(window.media, app.QComboBox)
         target_row = window.controls.layout().itemAt(0).layout()
         labels = [target_row.itemAt(index).widget().text() for index in range(target_row.count())
                   if isinstance(target_row.itemAt(index).widget(), QLabel)]
-        self.assertEqual(labels, ["Series:", "DDR Init:", "Choose Type:"])
+        self.assertEqual(labels, [])
         widgets = [target_row.itemAt(index).widget() for index in range(target_row.count())
-                   if not isinstance(target_row.itemAt(index).widget(), QLabel)]
-        self.assertEqual(widgets, [window.chip, window.ddr, window.media, window.reconnect_button])
-        expected = (window.media.sizeHint().width() * 5 + 3) // 4
-        previous_ddr_width = None
-        for width in (780, 800, 960):
-            with self.subTest(width=width):
-                window.resize(width, 560)
-                self.application.processEvents()
-                self.assertEqual(window.width(), width)
-                self.assertEqual(window.media.width(), expected)
-                self.assertGreater(window.ddr.geometry().left(), window.chip.geometry().right())
-                self.assertGreater(window.media.geometry().left(), window.ddr.geometry().right())
-                self.assertGreater(window.reconnect_button.geometry().left(), window.media.geometry().right())
-                self.assertTrue(window.controls.rect().contains(window.reconnect_button.geometry().bottomRight()))
-                if previous_ddr_width is not None:
-                    self.assertEqual(window.ddr.width() - previous_ddr_width, width - previous_width)
-                previous_ddr_width = window.ddr.width()
-                previous_width = width
+                   if target_row.itemAt(index).widget() is not None
+                   and not isinstance(target_row.itemAt(index).widget(), QLabel)]
+        self.assertEqual(widgets, [window.media])
+        for series, chip in backend.CHIPS.items():
+            window.chip.setCurrentText(series)
+            items = backend.CHIP_MEDIA[chip]
+            self.assertEqual([window.media.tabText(index) for index in range(window.media.count())], items)
+            previous_ddr_width = None
+            for width in (780, 800, 960):
+                with self.subTest(series=series, width=width):
+                    window.resize(width, 560)
+                    self.application.processEvents()
+                    self.assertEqual(window.width(), width)
+                    self.assertEqual(window.media.geometry().left(), 0)
+                    self.assertTrue(window.controls.rect().contains(window.media.geometry()))
+                    for index, media in enumerate(items):
+                        rectangle = window.media.tabRect(index)
+                        self.assertTrue(window.media.rect().contains(rectangle), media)
+                        self.assertGreaterEqual(rectangle.width(), window.media.fontMetrics().horizontalAdvance(media))
+                        QTest.mouseClick(window.media, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, rectangle.center())
+                        self.application.processEvents()
+                        self.assertEqual(window.media.currentText(), media)
+                        pages = {"SDRAM": window.ram, "MTP": window.mtp, "Pack": window.pack, "Mass Production": window.mass}
+                        self.assertIs(window.pages.currentWidget(), pages.get(media, window.flash))
+                    self.assertGreater(window.ddr.geometry().left(), window.chip.geometry().right())
+                    self.assertGreater(window.reconnect_button.geometry().left(), window.ddr.geometry().right())
+                    self.assertTrue(window.centralWidget().rect().contains(window.reconnect_button.geometry().bottomRight()))
+                    if previous_ddr_width is not None:
+                        self.assertEqual(window.ddr.width() - previous_ddr_width, width - previous_width)
+                    previous_ddr_width = window.ddr.width()
+                    previous_width = width
+            window.media.setCurrentIndex(0)
+            window.media.setFocus()
+            QTest.keyClick(window.media, Qt.Key.Key_Right)
+            self.assertEqual(window.media.currentText(), items[1])
+            window.set_busy(True)
+            self.assertFalse(window.media.isEnabled())
+            window.set_busy(False)
+            self.assertTrue(window.media.isEnabled())
 
     def test_default_window_size_is_800_by_560_for_all_pages(self):
         window = self.window()
@@ -1919,34 +1963,69 @@ class QtTests(unittest.TestCase):
                 self.assertLess(table_right, parameters.geometry().left())
                 self.assertGreater(panel.images_table.maximumHeight(), 180)
 
-    def test_popup_buttons_are_right_aligned_after_refresh_and_available_when_busy(self):
+    def test_attach_uses_visible_plug_icon_and_keeps_attach_action(self):
+        window = self.window()
+        self.assertEqual(window.reconnect_button.text(), "Attach")
+        image = window.reconnect_button.icon().pixmap(32, 32).toImage()
+        self.assertFalse(image.isNull())
+        pixels = [image.pixelColor(column, row) for row in range(image.height()) for column in range(image.width())]
+        self.assertTrue(any(pixel.alpha() and pixel.name() == "#005fb8" for pixel in pixels))
+        self.assertTrue(any(pixel.alpha() == 0 for pixel in pixels))
+        self.assertNotEqual(image, window.refresh_button.icon().pixmap(32, 32).toImage())
+        with patch.object(window, "submit") as submit:
+            window.reconnect_button.click()
+        submit.assert_called_once()
+        self.assertIn("-a", submit.call_args.args[0].arguments)
+
+    def test_connection_controls_follow_refresh_and_popup_buttons_are_in_banner(self):
         window = self.window()
         window.show()
         self.application.processEvents()
-        buttons = (window.refresh_button, window.console_button, window.trace_button, window.log_button)
+        self.assertEqual(window.reconnect_button.text(), "Attach")
+        buttons = (window.console_button, window.trace_button, window.log_button)
+        connection_controls = (window.refresh_button, window.devices, window.chip, window.ddr, window.reconnect_button)
+        banner = window.findChild(app.QFrame, "banner")
+        device_row = window.centralWidget().layout().itemAt(1).layout()
+        self.assertIs(device_row.itemAt(0).widget(), window.refresh_button)
+        labels = [device_row.itemAt(index).widget().text() for index in range(device_row.count())
+                  if isinstance(device_row.itemAt(index).widget(), QLabel)]
+        self.assertEqual(labels, ["Target:", "Series:", "DDR Init:"])
+        self.assertEqual(window.devices.minimumContentsLength(), 8)
+        device_width = window.devices.width()
         for width in (800, 780, 1060):
             with self.subTest(width=width):
                 window.resize(width, 560)
                 self.application.processEvents()
                 self.assertEqual(window.width(), width)
+                self.assertEqual(window.devices.width(), device_width)
                 rectangles = [QRect(control.mapTo(window, QPoint()), control.size()) for control in buttons]
                 for index, control in enumerate(buttons):
                     self.assertTrue(control.isVisible())
                     self.assertGreaterEqual(control.width(), control.sizeHint().width())
+                    self.assertIs(control.parentWidget(), banner)
+                    self.assertTrue(banner.rect().contains(control.geometry()))
                     self.assertEqual(rectangles[index].center().y(), rectangles[0].center().y())
                     if index:
                         self.assertGreater(rectangles[index].left(), rectangles[index - 1].right())
-                edge = window.centralWidget().mapTo(window, window.centralWidget().rect().topRight()).x()
-                margin = window.centralWidget().layout().contentsMargins().right()
+                edge = banner.mapTo(window, banner.rect().topRight()).x()
+                margin = banner.layout().contentsMargins().right()
                 self.assertEqual(rectangles[-1].right(), edge - margin)
+                connection_rectangles = [QRect(control.mapTo(window, QPoint()), control.size())
+                                         for control in connection_controls]
+                for index, rectangle in enumerate(connection_rectangles):
+                    self.assertTrue(window.rect().contains(rectangle))
+                    self.assertEqual(rectangle.center().y(), connection_rectangles[0].center().y())
+                    self.assertGreater(rectangle.top(), rectangles[0].bottom())
+                    if index:
+                        self.assertGreater(rectangle.left(), connection_rectangles[index - 1].right())
         window.set_busy(True)
-        self.assertFalse(window.devices.isEnabled())
-        self.assertFalse(window.refresh_button.isEnabled())
-        for control in buttons[1:]:
+        for control in connection_controls:
+            self.assertFalse(control.isEnabled())
+        for control in buttons:
             self.assertTrue(control.isEnabled())
         window.set_busy(False)
-        self.assertTrue(window.devices.isEnabled())
-        self.assertTrue(window.refresh_button.isEnabled())
+        for control in connection_controls:
+            self.assertTrue(control.isEnabled())
         window.media.setCurrentText("Mass Production")
         window.set_busy(True)
         window.set_busy(False)
@@ -1978,6 +2057,28 @@ class QtTests(unittest.TestCase):
         self.assertTrue(window.controls.isEnabled())
         self.assertTrue(window.close())
         self.assertFalse(window.isVisible())
+
+    def test_refresh_selects_first_device_and_uses_none_when_empty(self):
+        with patch.object(app.BackendRunner, "start") as start:
+            window = self.window()
+            self.assertEqual(window.devices.currentText(), "None")
+            self.assertEqual(window.devices.currentData(), "")
+            start.assert_not_called()
+            cases = [[], ["1:2.3"], ["1:2.3", "1:2.4"], []]
+            for paths in cases:
+                with self.subTest(paths=paths):
+                    window.refresh_devices()
+                    self.assertEqual(start.call_args.args[0].arguments, ["--list"])
+                    self.assertFalse(start.call_args.kwargs["preflight"])
+                    with patch.object(backend, "device_paths", return_value=paths):
+                        window.operation_finished(True, "")
+                    self.assertEqual([window.devices.itemText(index) for index in range(window.devices.count())], ["None"] + paths)
+                    self.assertEqual(window.devices.currentText(), paths[0] if paths else "None")
+                    self.assertEqual(window.devices.currentData(), paths[0] if paths else "")
+                    if paths:
+                        arguments = backend.attach(window.target()).arguments
+                        self.assertEqual(arguments[arguments.index("--device") + 1], paths[0])
+            self.assertEqual(start.call_count, len(cases))
 
     def test_window_does_not_launch_backend_and_preserves_media_lists(self):
         with patch.object(app.BackendRunner, "start") as start:
@@ -2095,7 +2196,7 @@ class QtTests(unittest.TestCase):
                 self.assertEqual([window.ddr.itemText(index) for index in range(window.ddr.count())], expected)
                 self.assertFalse(window.ddr.isEditable())
                 self.assertFalse(hasattr(window, "select_ddr"))
-                self.assertIs(window.ddr.parentWidget(), window.controls)
+                self.assertIs(window.ddr.parentWidget(), window.centralWidget())
                 for index in range(window.ddr.count()):
                     relative = Path(window.ddr.itemData(index))
                     self.assertFalse(relative.is_absolute())
@@ -2210,7 +2311,7 @@ class QtTests(unittest.TestCase):
     def test_nuc970_chip_switch_updates_ddr_media_aes_and_mtp_controls(self):
         window = self.window()
         self.assertEqual([window.chip.itemText(index) for index in range(window.chip.count())],
-                         ["NUC970", "NUC980", "NUC990"])
+                         ["MA35", "NUC970", "NUC980", "NUC990"])
         self.assertEqual(window.current_chip(), "nuc980")
         self.assertIn("SPI NAND", [window.media.itemText(i) for i in range(window.media.count())])
         self.assertNotIn("MTP", [window.media.itemText(i) for i in range(window.media.count())])
@@ -2243,30 +2344,178 @@ class QtTests(unittest.TestCase):
         self.assertEqual(restored.ddr.currentText(), "NUC972DF62Y.ini")
         self.assertEqual(restored.media.currentText(), "MTP")
 
-    def test_nuc990_series_selection_restores_own_ddr_and_nuc980_controls(self):
+    def test_ma35_series_lists_native_ddr_and_supported_controls(self):
+        window = self.window()
+        window.chip.setCurrentText("MA35")
+        window.show()
+        self.application.processEvents()
+        self.assertEqual(window.current_chip(), "ma35")
+        self.assertEqual(window.windowTitle(), "Nuvoton NuWriter - MA35")
+        self.assertEqual(window.ddr.count(), 31)
+        self.assertEqual(window.ddr.currentText(), "MA35D16F887C.bin")
+        self.assertEqual(window.ddr.currentData(), "sys_cfg/ma35/MA35D16F887C.bin")
+        self.assertEqual(window.size().toTuple(), (800, 560))
+        self.assertEqual([window.media.itemText(index) for index in range(window.media.count())], backend.CHIP_MEDIA["ma35"])
+        self.assertFalse(window.ram.dtb_enabled.isEnabled())
+        window.ram.address.setText("0x100000000")
+        self.assertTrue(window.ram.address.hasAcceptableInput())
+        window.media.setCurrentText("SPI NOR")
+        window.flash.offset.setText("0x100000000")
+        self.assertTrue(window.flash.offset.hasAcceptableInput())
+        dialog = app.RangeDialog("eMMC", parent=window)
+        dialog.start.setText("0x100000000")
+        self.assertTrue(dialog.start.hasAcceptableInput())
+        dialog.close()
+        for control in (window.flash.program_button, window.flash.read_button, window.flash.verify_button,
+                        window.flash.erase_button):
+            self.assertTrue(control.isEnabled())
+        self.assertFalse(window.flash.kind_buttons["Loader"].isVisibleTo(window.flash))
+        data_position = window.flash.kind_layout.getItemPosition(window.flash.kind_layout.indexOf(window.flash.kind_buttons["Data"]))
+        pack_position = window.flash.kind_layout.getItemPosition(window.flash.kind_layout.indexOf(window.flash.kind_buttons["Pack"]))
+        self.assertEqual(data_position[:2], (0, 0))
+        self.assertEqual(pack_position[:2], (0, 1))
+        self.assertFalse(window.flash.aes_key_row.isVisibleTo(window.flash))
+        self.assertNotIn("Mass Production", backend.CHIP_MEDIA["ma35"])
+
+    def test_ma35_msc_completion_reports_acknowledgement_not_disk_detection(self):
+        window = self.window()
+        for operation in ("USB MSC export", "USB MSC eject"):
+            with self.subTest(operation=operation):
+                window.operation = operation
+                window.operation_finished(True, "Completed")
+                self.assertEqual(window.status.text(), "Acknowledged")
+                self.assertIn("request acknowledged", window.status.toolTip())
+                self.assertIn("host disk state is not verified", window.collected[-1])
+                self.assertNotIn("Completed", window.collected[-1])
+                window.operation_finished(False, "MSC header acknowledgement failed")
+                self.assertEqual(window.status.text(), "Failed")
+                self.assertEqual(window.status.toolTip(), "MSC header acknowledgement failed")
+
+    def test_ma35_msc_controls_submit_native_commands_with_confirmation(self):
+        window = self.window()
+        window.chip.setCurrentText("MA35")
+        window.media.setCurrentText("eMMC")
+        self.assertTrue(window.flash.msc_controls.isVisibleTo(window.flash))
+        self.assertFalse(window.flash.format_button.isVisibleTo(window.flash))
+        self.assertFalse(window.flash.erase_button.isVisibleTo(window.flash))
+        with patch.object(app.QInputDialog, "getText", return_value=("0x200", True)), \
+             patch.object(window, "submit") as submit:
+            window.flash.msc_button.click()
+            command = submit.call_args.args[0]
+            self.assertEqual(command.arguments[:3], ["-s", "emmc", "0x200"])
+            self.assertTrue(submit.call_args.kwargs["warning"])
+            window.media.setCurrentText("SD")
+            window.flash.eject_button.click()
+            command = submit.call_args.args[0]
+            self.assertEqual(command.arguments[:5], ["-s", "sd", "0x200", "-o", "eject"])
+        window.media.setCurrentText("SPI NOR")
+        self.assertFalse(window.flash.msc_controls.isVisibleTo(window.flash))
+
+    def test_ma35_high_offsets_and_native_pack_types_survive_series_switch(self):
+        window = self.window()
+        window.media.setCurrentText("SPI NOR")
+        window.flash.images.append(backend.ImageEntry(str(self.root / "legacy.bin"), offset="0x10000"))
+        window.flash.refresh()
+        window.chip.setCurrentText("MA35")
+        self.assertEqual(window.flash.images, [])
+        window.flash.images.append(backend.ImageEntry(str(self.root / "ma35.bin"), offset="0x100000000"))
+        window.flash.refresh()
+        window.flash.images_table.selectRow(0)
+        window.flash.select_image()
+        self.assertEqual(window.flash.current_image().offset, "0x100000000")
+        window.ddr.setCurrentText("MA35D16A887C.bin")
+        window.chip.setCurrentText("NUC980")
+        self.assertEqual(window.flash.images[0].offset, "0x10000")
+        window.chip.setCurrentText("MA35")
+        self.assertEqual(window.flash.images[0].offset, "0x100000000")
+        window.close()
+        restored = self.window()
+        self.assertEqual(restored.current_chip(), "ma35")
+        self.assertEqual(restored.ddr.currentText(), "MA35D16A887C.bin")
+        self.assertEqual(restored.flash.images[0].offset, "0x100000000")
+        for mode, expected in (("emmc", "eMMC"), ("sd", "SD")):
+            config = self.root / "pack.json"
+            config.write_text(json.dumps({"chip": "ma35", "mode": mode, "image": []}))
+            with patch.object(restored, "error") as error:
+                restored.pack.load_json(config)
+                error.assert_not_called()
+            self.assertEqual(restored.pack.media.currentText(), expected)
+        dialog = app.PackImageDialog({"file": "ma35.bin", "type": 2, "offset": "0x100000000"},
+                                     parent=restored, chip="ma35")
+        self.assertEqual([dialog.kind.itemText(index) for index in range(dialog.kind.count())], list(backend.MA35_PACK_TYPES))
+        self.assertEqual(dialog.kind.currentText(), "uboot")
+        self.assertFalse(dialog.execute.isEnabled())
+        dialog.validate()
+        self.assertEqual(dialog.result_image["offset"], "0x100000000")
+        self.assertEqual(dialog.result_image["type"], "uboot")
+
+    def test_ma35_gui_commands_validate_with_real_native_cli(self):
+        image = self.root / "MA35 prepared image.bin"
+        image.write_bytes(b"prepared MA35 test image")
+        target = backend.Target(str(backend.ROOT / "sys_cfg" / "ma35" / "MA35D16F887C.bin"), chip="ma35")
+        commands = [backend.attach(target), backend.download(target, image, "0x80000000", True)]
+        for media in backend.CHIP_PACK_MEDIA["ma35"]:
+            commands.append(backend.program(target, media, backend.ImageEntry(str(image), offset="0x100000000"), verify=True))
+            commands.append(backend.read(target, media, self.root / "readback.bin", start="0x100000000"))
+            if media in {"SPI NAND", "SPI NOR", "NAND"}:
+                commands.append(backend.erase(target, media))
+            else:
+                commands.extend((backend.storage(target, media, "0x200"), backend.storage(target, media, eject=True)))
+            config = self.root / (backend.MEDIA[media] + ".json")
+            config.write_text(json.dumps({"chip": "ma35", "mode": backend.MEDIA[media],
+                                          "image": [{"file": str(image), "offset": "0x100000000", "type": "tfa"}]}))
+            commands.append(backend.pack(config, self.root / "pack.bin", media, chip="ma35"))
+        for command in commands:
+            with self.subTest(arguments=command.arguments):
+                done = QSignalSpy(self.runner.finished)
+                checked = backend.Command(command.arguments + ["--check"], cwd=command.cwd, label=command.label)
+                self.runner.start(checked, preflight=False)
+                self.wait_finished(done)
+                self.assertTrue(done.at(0)[0], done.at(0)[1])
+        self.assertFalse((self.root / "pack.bin").exists())
+        self.assertFalse((self.root / "readback.bin").exists())
+
+    def test_nuc990_series_selection_restores_native_ddr_and_capabilities(self):
         window = self.window()
         window.chip.setCurrentText("NUC990")
         self.assertEqual(window.current_chip(), "nuc990")
         self.assertEqual(window.windowTitle(), "Nuvoton NuWriter - NUC990")
-        self.assertEqual(window.ddr.currentText(), "COMING_SOON.ini")
-        self.assertEqual(window.ddr.currentData(), "sys_cfg/nuc990/COMING_SOON.ini")
+        self.assertEqual(window.ddr.currentText(), "NUC990.ini")
+        self.assertEqual(window.ddr.currentData(), "sys_cfg/nuc990/NUC990.ini")
+        self.assertEqual([window.ddr.itemText(index) for index in range(window.ddr.count())],
+                 ["NUC990.ini", "NUC990_360MHz.ini"])
         self.assertEqual([window.media.itemText(index) for index in range(window.media.count())],
-                         backend.CHIP_MEDIA["nuc980"])
+                 backend.CHIP_MEDIA["nuc990"])
         for panel in (window.pack, window.mass):
             self.assertEqual([panel.media.itemText(index) for index in range(panel.media.count())],
-                             backend.CHIP_PACK_MEDIA["nuc980"])
+                             backend.CHIP_PACK_MEDIA["nuc990"])
         window.media.setCurrentText("SPI NAND")
         self.assertFalse(window.flash.aes_key_row.isVisibleTo(window.flash))
+        for control in (window.flash.program_button, window.flash.read_button, window.flash.erase_button,
+                        window.flash.verify_button):
+            self.assertFalse(control.isEnabled())
+        self.assertFalse(window.ram.dtb_enabled.isEnabled())
+        dialog = app.PackImageDialog(parent=window, chip="nuc990")
+        self.assertEqual([dialog.kind.itemText(index) for index in range(dialog.kind.count())], ["data"])
         self.assertEqual(window.target().chip, "nuc990")
+        window.ddr.setCurrentText("NUC990_360MHz.ini")
         window.chip.setCurrentText("NUC980")
         self.assertEqual(window.ddr.currentText(), "NUC980DK71YC.ini")
+        self.assertTrue(window.flash.program_button.isEnabled())
+        self.assertTrue(window.ram.dtb_enabled.isEnabled())
         window.chip.setCurrentText("NUC990")
-        self.assertEqual(window.ddr.currentText(), "COMING_SOON.ini")
+        self.assertEqual(window.ddr.currentText(), "NUC990_360MHz.ini")
         window.close()
         restored = self.window()
         self.assertEqual(restored.current_chip(), "nuc990")
-        self.assertEqual(restored.ddr.currentText(), "COMING_SOON.ini")
+        self.assertEqual(restored.ddr.currentText(), "NUC990_360MHz.ini")
         self.assertEqual(restored.media.currentText(), "SPI NAND")
+        config = self.root / "nuc990-sdh0.json"
+        config.write_text(json.dumps({"chip": "nuc990", "mode": "sd", "image": []}), encoding="utf-8")
+        with patch.object(restored, "error") as error:
+            restored.pack.load_json(config)
+            error.assert_not_called()
+        self.assertEqual(restored.pack.media.currentText(), "SDH0")
 
     def test_nuc970_real_backend_check_for_attach_aes_and_mtp(self):
         sample = backend.ROOT / "sample"
@@ -2293,24 +2542,27 @@ class QtTests(unittest.TestCase):
             backend.mtp_program(backend.Target(str(backend.ROOT / "sys_cfg" / "nuc980" / "NUC980DK71YC.ini"), chip="nuc980"),
                                 str(key_file), "AES", "SPI NOR")
 
-    def test_nuc990_real_backend_checks_nuc980_compatible_routes(self):
+    def test_nuc990_real_backend_checks_native_routes(self):
         image = self.root / "image.bin"
         image.write_bytes(b"NUC990 compatibility test")
-        target = backend.Target(str(backend.ROOT / "sys_cfg" / "nuc990" / "COMING_SOON.ini"), chip="nuc990")
+        target = backend.Target(str(backend.ROOT / "sys_cfg" / "nuc990" / "NUC990.ini"), chip="nuc990")
         commands = [backend.attach(target), backend.download(target, image, "0x8000", False)]
         for media in backend.CHIP_PACK_MEDIA["nuc990"]:
             commands.append(backend.program(target, media, backend.ImageEntry(str(image)), verify=True))
             commands.append(backend.read(target, media, self.root / "readback.bin"))
-            if media != "SD/eMMC":
+            if media not in {"SDH0", "SDH1"}:
                 commands.append(backend.erase(target, media))
             config = self.root / (backend.MEDIA[media] + ".json")
             config.write_text(json.dumps({"chip": "nuc990", "mode": backend.MEDIA[media],
                                           "image": [{"file": str(image), "offset": "0x0", "type": "data"}]}),
                               encoding="utf-8")
             commands.append(backend.pack(config, self.root / "pack.bin", media, chip="nuc990"))
-        config = self.root / "format.ini"
-        config.write_text(backend.format_configuration(target, 32, [128, 0]), encoding="utf-8")
-        commands.append(backend.Command(["--chip", "nuc990", str(config)]))
+        with self.assertRaises(ValueError):
+            backend.format_configuration(target, 32, [128, 0])
+        with self.assertRaises(ValueError):
+            backend.download(target, image, "0x8000", True, str(image))
+        with self.assertRaises(ValueError):
+            backend.program(target, "SPI NOR", backend.ImageEntry(str(image), "Loader"))
         for command in commands:
             with self.subTest(label=command.label, args=command.arguments):
                 done = QSignalSpy(self.runner.finished)

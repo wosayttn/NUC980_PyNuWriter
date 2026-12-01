@@ -11,29 +11,34 @@ from typing import Optional
 
 ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
 BACKEND = ROOT / "nuwriter.py"
-CHIPS = {"NUC980": "nuc980", "NUC970": "nuc970", "NUC990": "nuc990"}
-CHIP_DDR_DEFAULTS = {"nuc980": "NUC980DK71YC.ini", "nuc970": "NUC972DF62Y.ini", "nuc990": "COMING_SOON.ini"}
+CHIPS = {"NUC980": "nuc980", "NUC970": "nuc970", "NUC990": "nuc990", "MA35": "ma35"}
+CHIP_DDR_DEFAULTS = {"nuc980": "NUC980DK71YC.ini", "nuc970": "NUC972DF62Y.ini",
+                     "nuc990": "NUC990.ini", "ma35": "MA35D16F887C.bin"}
 CHIP_MEDIA = {
     "nuc980": ["SDRAM", "SPI NOR", "NAND", "SD/eMMC", "SPI NAND", "Pack", "Mass Production"],
     "nuc970": ["SDRAM", "SPI NOR", "NAND", "SD/eMMC", "MTP", "Pack", "Mass Production"],
 }
-CHIP_MEDIA["nuc990"] = list(CHIP_MEDIA["nuc980"])
+CHIP_MEDIA["nuc990"] = ["SDRAM", "SPI NOR", "NAND", "SDH0", "SDH1", "SPI NAND", "Pack"]
+CHIP_MEDIA["ma35"] = ["SDRAM", "SPI NOR", "NAND", "eMMC", "SD", "SPI NAND", "Pack"]
 CHIP_PACK_MEDIA = {
     "nuc980": ["SPI NAND", "SPI NOR", "NAND", "SD/eMMC"],
     "nuc970": ["SPI NOR", "NAND", "SD/eMMC"],
 }
-CHIP_PACK_MEDIA["nuc990"] = list(CHIP_PACK_MEDIA["nuc980"])
+CHIP_PACK_MEDIA["nuc990"] = ["SPI NAND", "SPI NOR", "NAND", "SDH0", "SDH1"]
+CHIP_PACK_MEDIA["ma35"] = ["SPI NAND", "SPI NOR", "NAND", "eMMC", "SD"]
 MEDIA = {"SDRAM": "ddr", "NAND": "nand", "SPI NOR": "spinor",
-         "SPI NAND": "spinand", "SD/eMMC": "sd", "MTP": "mtp"}
+         "SPI NAND": "spinand", "SD/eMMC": "sd", "SDH0": "sd", "SDH1": "sd1", "MTP": "mtp",
+         "eMMC": "emmc", "SD": "sd"}
 KINDS = {"Data": "data", "Environment": "env", "Loader": "loader", "Pack": "pack"}
+MA35_PACK_TYPES = {"data": 0, "tfa": 1, "uboot": 2, "linux": 3, "ddr": 4, "tee": 5, "dtb": 6}
 MTP_AES_MODES = {"USB": "usb", "eMMC / SD": "emmc", "NAND": "nand", "SPI NOR": "spinor"}
 MTP_SHA_MODES = {"USB without SHA": "usb_no_sha", "USB with SHA": "usb_sha"}
 
 
-def number(text):
+def number(text, bits=32):
     value = int(str(text).strip(), 0)
-    if not 0 <= value <= 0xFFFFFFFF:
-        raise ValueError("Address/length must be in the unsigned 32-bit range.")
+    if bits not in {32, 64} or not 0 <= value < 1 << bits:
+        raise ValueError(f"Address/length must be in the unsigned {bits}-bit range.")
     return value
 
 
@@ -94,6 +99,9 @@ class Target:
     def ddr_file(self):
         return str(input_file(self.ddr))
 
+    def number(self, text):
+        return number(text, 64 if self.normalized_chip() == "ma35" else 32)
+
 
 @dataclass
 class Command:
@@ -129,6 +137,8 @@ def program(target, media, image, verify=False):
         raise ValueError("Select flash media and an image type.")
     _validate_flash_media(target, media)
     chip = target.normalized_chip()
+    if chip in {"nuc990", "ma35"} and image.kind not in {"Data", "Pack"}:
+        raise ValueError(f"{chip.upper()} requires prepared Data images or native Pack files.")
     aes_key = image.aes_key.strip() if isinstance(image.aes_key, str) else ""
     if image.kind == "Pack":
         if aes_key:
@@ -137,10 +147,12 @@ def program(target, media, image, verify=False):
         if verify:
             arguments += ["-o", "verify"]
     else:
-        offset = number(image.offset)
-        execute = number(image.execute)
+        offset = target.number(image.offset)
+        execute = 0 if chip in {"nuc990", "ma35"} else number(image.execute)
         arguments = ["-w", MEDIA[media], hex(offset), filename, "-t", KINDS[image.kind],
                      "--exec-addr", hex(execute)]
+        if chip in {"nuc990", "ma35"}:
+            arguments = arguments[:-2]
         if image.kind == "Loader":
             if offset != (0x400 if media == "SD/eMMC" else 0):
                 raise ValueError("Loader offset must be 0 for flash or 0x400 for SD/eMMC.")
@@ -175,7 +187,9 @@ def mtp_program(target, source_file, option, mode, encrypt_enabled=True, lock=Fa
 
 
 def download(target, filename, address, execute=False, dtb="", dtb_address="0x1400000", bootargs=None):
-    arguments = ["-w", "ddr", hex(number(address)), str(input_file(filename))]
+    if target.normalized_chip() in {"nuc990", "ma35"} and (dtb or bootargs is not None):
+        raise ValueError(f"{target.normalized_chip().upper()} DTB/bootargs execution ABI is not verified; use a prepared RAM image.")
+    arguments = ["-w", "ddr", hex(target.number(address)), str(input_file(filename))]
     if execute:
         arguments += ["-o", "execute"]
     if dtb:
@@ -198,34 +212,48 @@ def read(target, media, filename, start="0x0", length="0x20000", all_flash=False
     if all_flash:
         arguments += ["all", str(destination)]
         if media == "SPI NOR":
-            size = number(flash_size)
+            size = target.number(flash_size)
             if not size:
                 raise ValueError("SPI NOR read-all requires its flash size in bytes.")
             arguments += ["--flash-size", hex(size)]
     else:
-        count = number(length)
+        count = target.number(length)
         if not count:
             raise ValueError("Read length must be greater than zero.")
-        arguments += [hex(number(start)), hex(count), str(destination)]
+        arguments += [hex(target.number(start)), hex(count), str(destination)]
     return Command(arguments + target.options(), label=f"{media} read")
 
 
 def erase(target, media, start="0x0", length="0x20000", all_flash=True):
-    if media not in MEDIA or media in {"SDRAM", "SD/eMMC", "MTP"}:
+    if media not in MEDIA or media in {"SDRAM", "SD/eMMC", "SDH0", "SDH1", "eMMC", "SD", "MTP"}:
         raise ValueError("Erase is supported only for NAND, SPI NAND and SPI NOR.")
     _validate_flash_media(target, media)
     arguments = ["-e", MEDIA[media]]
     if all_flash:
         arguments.append("all")
     else:
-        count = number(length)
+        count = target.number(length)
         if not count:
             raise ValueError("Erase length must be greater than zero.")
-        arguments += [hex(number(start)), hex(count)]
+        arguments += [hex(target.number(start)), hex(count)]
     return Command(arguments + target.options(), label=f"{media} erase")
 
 
+def storage(target, media, reserved="0x0", eject=False):
+    if target.normalized_chip() != "ma35" or media not in {"eMMC", "SD"} or target.massproduct:
+        raise ValueError("USB MSC requires one MA35 eMMC/SD target.")
+    amount = target.number(reserved)
+    if amount % 512:
+        raise ValueError("USB MSC reserved bytes must align to 512.")
+    arguments = ["-s", MEDIA[media], hex(amount)]
+    if eject:
+        arguments += ["-o", "eject"]
+    return Command(arguments + target.options(), label="USB MSC eject" if eject else "USB MSC export")
+
+
 def format_configuration(target, reserved, sizes):
+    if target.normalized_chip() in {"nuc990", "ma35"}:
+        raise ValueError(f"{target.normalized_chip().upper()} SD formatting is not implemented.")
     if not 1 <= len(sizes) <= 4 or sizes[-1] != 0:
         raise ValueError("Select 1-4 partitions; the last partition uses remaining capacity.")
     if any(number(value) == 0 for value in sizes[:-1]):
@@ -258,7 +286,11 @@ def pack_document(document, media, chip=None):
     result.pop("media", None)
     result["mode"] = MEDIA[media]
     if chip is not None and "chip" in result:
-        result["chip"] = str(chip).strip().lower()
+        selected = str(chip).strip().lower()
+        declared = str(result["chip"]).strip().lower()
+        if "ma35" in {selected, declared} and selected != declared:
+            raise ValueError(f"Pack JSON is for {declared.upper()}; open a configuration for {selected.upper()}.")
+        result["chip"] = selected
     return result
 
 
@@ -274,6 +306,7 @@ def protect_pack_inputs(document, directory, output, config=None):
                     protected.add((ROOT / "sys_cfg" / "nuc980" / path).resolve())
                     protected.add((ROOT / "sys_cfg" / "nuc970" / path).resolve())
                     protected.add((ROOT / "sys_cfg" / "nuc990" / path).resolve())
+                    protected.add((ROOT / "sys_cfg" / "ma35" / path).resolve())
                 elif key in {"aes_key", "key_file"} or image.get("type") == "mtp":
                     protected.add((ROOT / "key_cfg" / path).resolve())
                     protected.add((ROOT / "key_cfg" / "nuc970" / path).resolve())
@@ -283,6 +316,7 @@ def protect_pack_inputs(document, directory, output, config=None):
         protected.add((ROOT / "sys_cfg" / "nuc980" / document["ddr"]).resolve())
         protected.add((ROOT / "sys_cfg" / "nuc970" / document["ddr"]).resolve())
         protected.add((ROOT / "sys_cfg" / "nuc990" / document["ddr"]).resolve())
+        protected.add((ROOT / "sys_cfg" / "ma35" / document["ddr"]).resolve())
     if Path(output).resolve() in protected:
         raise ValueError("Output cannot overwrite the configuration or its image/DDR inputs.")
 

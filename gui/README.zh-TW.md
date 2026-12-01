@@ -32,13 +32,16 @@ GUI 需要桌面環境。獨立版不需安裝 Python。
 ## 連接板子
 
 1. 將板子設為 USB Boot 模式，連接 USB Device 埠與電腦。
-2. 在 **Series** 選擇目標系列（**NUC980**、**NUC970** 或 **NUC990**），再從 `sys_cfg/<series>/` 選擇對應的 **DDR Init** 設定，並按 **Refresh** 列出裝置。
+2. 在 **Series** 選擇目標系列（**MA35**、**NUC970**、**NUC980** 或 **NUC990**），再從 `sys_cfg/<series>/` 選擇對應的 **DDR Init** 設定，並按 **Refresh** 列出裝置。
 3. 選擇 **USB Device**；只接一張板子時可用 **Auto**。
 4. 按 **Re-Connect**。板子重置或重新上電後須再次執行。
 
 **Re-Connect 可能透過 CH341 重置板子。** 未使用該轉接器時，請手動重置至 USB Boot 模式。
-**NUC990** 目前沿用 NUC980 操作，使用 `sys_cfg/nuc990/COMING_SOON.ini` 與 `xusb/nuc990/`；連接前請確認 DDR 設定與韌體適用於您的板子。
+**NUC990** 使用原生協定、`sys_cfg/nuc990/NUC990.ini` 或 `NUC990_360MHz.ini`，以及 raw `xusb/nuc990/xusb.bin`。目前提供 Re-Connect、預先產生的 RAM 映像下載／執行與離線 Pack。儲存讀寫／擦除、格式化及量產暫停用，須先確認韌體 INFO 版型（76/80 bytes）。Pack 僅接受預先產生的 Data 映像；Loader/Environment 轉換、DTB/Bootargs、Secure Boot 與 OTP 尚未實作。
 切換至 **NUC970** 時，**Choose type** 會隱藏 **SPI NAND** 並顯示 **MTP** 分頁，且 Flash 與 Pack 編輯器會顯示選填的 **AES Key** 欄位（可選用 `key_cfg/nuc970/*.dat`）。**勾選 Lock MTP 將永久鎖定晶片金鑰且不可復原。**
+
+**MA35** 列出原生 DDR `.bin`，預設為 `MA35D16F887C.bin`，請依板子選擇。位址與長度支援 64-bit，**eMMC** 與 **SD** 分開列出；Flash 僅接受預先產生的 **Data** 或原生 **Pack**，不套用舊系列 Loader/Environment 轉換。Pack 編輯器提供 Data/TFA/U-Boot/Linux/DDR/TEE/DTB 類型。MA35 映像清單與 DDR 選擇會與舊系列分開保存。
+選擇 **eMMC** 或 **SD** 時，可按 **USB MSC** 匯出儲存裝置，保留位元組數須對齊 512。先完成主機寫入並卸載檔案系統，再按 **Eject** 退出；作業系統可能修改已匯出的儲存內容。Format、DTB/Bootargs、量產、Secure Boot 與 OTP/PKCS#11 尚未開放。缺少對照或 PDID 為零不代表相容性已驗證，詳見 [MA35 CLI 說明](../README.zh-TW.md#ma35-cli)。
 
 <p align="center">
 	<img src="screenshot/21_confirm_reconnect.png" alt="Re-Connect 確認視窗" width="450" />

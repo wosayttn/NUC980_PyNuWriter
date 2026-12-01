@@ -1,0 +1,176 @@
+name: SBOM
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sbom:
+    name: Generate SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            gui/requirements.txt
+            .github/scripts/requirements-export.txt
+
+      - name: Prepare isolated Python environments
+        run: |
+          mkdir -p "${{ runner.temp }}/sbom-envs" "${{ runner.temp }}/sbom-output"
+
+          python -m venv "${{ runner.temp }}/sbom-envs/cli"
+          "${{ runner.temp }}/sbom-envs/cli/bin/python" -m pip install -r requirements.txt
+
+          python -m venv "${{ runner.temp }}/sbom-envs/gui"
+          "${{ runner.temp }}/sbom-envs/gui/bin/python" -m pip install -r gui/requirements.txt
+
+          python -m venv "${{ runner.temp }}/sbom-envs/export"
+          "${{ runner.temp }}/sbom-envs/export/bin/python" -m pip install -r .github/scripts/requirements-export.txt
+
+      - name: Generate source SBOM (SPDX)
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: ${{ runner.temp }}/sbom-output/nuwriter-source.spdx.json
+          upload-artifact: "false"
+          upload-release-assets: "false"
+
+      - name: Generate source SBOM (CycloneDX)
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/sbom-output/nuwriter-source.cdx.json
+          upload-artifact: "false"
+          upload-release-assets: "false"
+
+      - name: Generate CLI environment SBOM (SPDX)
+        uses: anchore/sbom-action@v0
+        with:
+          path: ${{ runner.temp }}/sbom-envs/cli
+          format: spdx-json
+          output-file: ${{ runner.temp }}/sbom-output/nuwriter-cli-env.spdx.json
+          upload-artifact: "false"
+          upload-release-assets: "false"
+
+      - name: Generate CLI environment SBOM (CycloneDX)
+        uses: anchore/sbom-action@v0
+        with:
+          path: ${{ runner.temp }}/sbom-envs/cli
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/sbom-output/nuwriter-cli-env.cdx.json
+          upload-artifact: "false"
+          upload-release-assets: "false"
+
+      - name: Generate GUI environment SBOM (SPDX)
+        uses: anchore/sbom-action@v0
+        with:
+          path: ${{ runner.temp }}/sbom-envs/gui
+          format: spdx-json
+          output-file: ${{ runner.temp }}/sbom-output/nuwriter-gui-env.spdx.json
+          upload-artifact: "false"
+          upload-release-assets: "false"
+
+      - name: Generate GUI environment SBOM (CycloneDX)
+        uses: anchore/sbom-action@v0
+        with:
+          path: ${{ runner.temp }}/sbom-envs/gui
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/sbom-output/nuwriter-gui-env.cdx.json
+          upload-artifact: "false"
+          upload-release-assets: "false"
+
+      - name: Generate export environment SBOM (SPDX)
+        uses: anchore/sbom-action@v0
+        with:
+          path: ${{ runner.temp }}/sbom-envs/export
+          format: spdx-json
+          output-file: ${{ runner.temp }}/sbom-output/nuwriter-export-env.spdx.json
+          upload-artifact: "false"
+          upload-release-assets: "false"
+
+      - name: Generate export environment SBOM (CycloneDX)
+        uses: anchore/sbom-action@v0
+        with:
+          path: ${{ runner.temp }}/sbom-envs/export
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/sbom-output/nuwriter-export-env.cdx.json
+          upload-artifact: "false"
+          upload-release-assets: "false"
+
+      - name: Verify SBOMs, compute checksums, and write summary
+        env:
+          SBOM_DIR: ${{ runner.temp }}/sbom-output
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          sbom_dir = Path(os.environ["SBOM_DIR"])
+          expected_envs = {
+              "nuwriter-source": set(),
+              "nuwriter-cli-env": {"pyusb", "pyfdt", "pyserial"},
+              "nuwriter-gui-env": {"pyusb", "pyfdt", "pyserial", "pyside6", "pyte", "psutil"},
+              "nuwriter-export-env": {"pyusb", "pyfdt", "pyserial", "pyside6", "pyte", "psutil", "pyinstaller"},
+          }
+
+          summary_rows = []
+          for prefix, required in expected_envs.items():
+              for suffix, fmt in ((".spdx.json", "SPDX JSON"), (".cdx.json", "CycloneDX JSON")):
+                  path = sbom_dir / f"{prefix}{suffix}"
+                  assert path.is_file(), f"Missing SBOM file: {path}"
+                  data = json.loads(path.read_text(encoding="utf-8"))
+                  if suffix == ".spdx.json":
+                      assert "spdxVersion" in data, f"Invalid SPDX document: {path}"
+                      entries = data.get("packages", [])
+                  else:
+                      assert data.get("bomFormat") == "CycloneDX", f"Invalid CycloneDX document: {path}"
+                      entries = data.get("components", [])
+                  assert entries, f"No components found in {path}"
+                  names = {str(item.get("name", "")).lower().replace("_", "-") for item in entries}
+                  missing = sorted(pkg for pkg in required if pkg not in names)
+                  assert not missing, f"Missing expected packages {missing} in {path.name}"
+                  with path.open("rb") as stream:
+                      digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                  path.with_name(path.name + ".sha256").write_text(f"{digest}  {path.name}\n", encoding="ascii")
+                  summary_rows.append((path.name, fmt, len(entries), digest))
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              lines = [
+                  "## Generated SBOMs",
+                  "",
+                  "| File | Format | Components | SHA-256 |",
+                  "| --- | --- | ---: | --- |",
+              ]
+              for filename, fmt, count, digest in summary_rows:
+                  lines.append(f"| `{filename}` | {fmt} | {count} | `{digest}` |")
+              with Path(summary_path).open("a", encoding="utf-8") as stream:
+                  stream.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Upload SBOM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuwriter-sbom
+          path: ${{ runner.temp }}/sbom-output/*
+          if-no-files-found: error
+          retention-days: 30

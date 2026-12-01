@@ -45,10 +45,24 @@ def smoke_gui(application, window_class, report):
         window.chip.setCurrentText("NUC990")
         application.processEvents()
         nuc990_ddr_count = window.ddr.count()
-        if (window.current_chip() != "nuc990" or nuc990_ddr_count == 0
+        if (window.current_chip() != "nuc990" or nuc990_ddr_count != 2
+                or window.ddr.currentText() != "NUC990.ini"
                 or "SPI NAND" not in [window.media.itemText(i) for i in range(window.media.count())]):
             raise RuntimeError("Bundled NUC990 series, DDR settings or SPI NAND media option are missing")
+        window.media.setCurrentText("SPI NAND")
+        if window.flash.program_button.isEnabled():
+            raise RuntimeError("Unverified NUC990 storage programming must remain disabled")
+        window.chip.setCurrentText("MA35")
+        application.processEvents()
+        ma35_ddr_count = window.ddr.count()
+        if (window.current_chip() != "ma35" or ma35_ddr_count != 31
+                or window.ddr.currentText() != "MA35D16F887C.bin"):
+            raise RuntimeError("Bundled MA35 series or native DDR settings are missing")
+        window.media.setCurrentText("eMMC")
+        if not window.flash.msc_controls.isVisibleTo(window.flash) or not window.flash.program_button.isEnabled():
+            raise RuntimeError("MA35 native storage/MSC controls are unavailable")
         window.chip.setCurrentText("NUC980")
+        window.media.setCurrentText("SDRAM")
         application.processEvents()
         pyte_source = Path(console.pyte.__file__)
         if pyte_source.suffix != ".py" or not pyte_source.is_file():
@@ -61,6 +75,7 @@ def smoke_gui(application, window_class, report):
                                                "ddr_settings": window.ddr.count(),
                                                "nuc970_ddr_settings": nuc970_ddr_count,
                                                "nuc990_ddr_settings": nuc990_ddr_count,
+                                               "ma35_ddr_settings": ma35_ddr_count,
                                                "pyte_source": str(pyte_source),
                                                "gio_module_dir": os.environ.get("GIO_MODULE_DIR"),
                                                "backend": window.runner.current.invocation()}),

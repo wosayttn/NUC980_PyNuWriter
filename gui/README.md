@@ -32,13 +32,16 @@ Windows screenshots below use example paths, addresses and results.
 ## Connect
 
 1. Put the board in USB Boot mode and connect its USB Device port to the PC.
-2. Select the target **Series** (**NUC980**, **NUC970**, or **NUC990**), then select its **DDR Init** setting from `sys_cfg/<series>/`. Use **Refresh** to list devices.
+2. Select the target **Series** (**MA35**, **NUC970**, **NUC980**, or **NUC990**), then select its **DDR Init** setting from `sys_cfg/<series>/`. Use **Refresh** to list devices.
 3. Select a **USB Device**, or use **Auto** for one connected board.
 4. Click **Re-Connect**. Repeat after resetting or power-cycling the board.
 
 **Re-Connect may reset the board through a CH341 adapter.** Without that adapter, reset manually into USB Boot mode.
-**NUC990** currently uses NUC980 operations with `sys_cfg/nuc990/COMING_SOON.ini` and `xusb/nuc990/`; confirm the DDR settings and firmware for your board before connecting.
+**NUC990** uses its native protocol, `sys_cfg/nuc990/NUC990.ini` or `NUC990_360MHz.ini`, and raw `xusb/nuc990/xusb.bin`. Re-Connect, prepared RAM images and offline Pack are available. Storage reads/writes/erase, format and mass production are disabled until the firmware INFO layout (76/80 bytes) is confirmed. Pack accepts prepared Data images only; Loader/Environment conversion, DTB/Bootargs, secure boot and OTP are not implemented.
 When **NUC970** is selected, **Choose type** replaces **SPI NAND** with **MTP**, and Flash/Pack editors expose an optional **AES Key** field (`key_cfg/nuc970/*.dat`). **Locking MTP permanently prevents future key changes.**
+
+**MA35** lists native DDR `.bin` files; the default is `MA35D16F887C.bin`, but select the binary matching your board. Addresses and lengths support 64 bits. **eMMC** and **SD** are separate media; Flash accepts prepared **Data** or native **Pack** files, not legacy Loader/Environment conversion. The Pack editor provides Data/TFA/U-Boot/Linux/DDR/TEE/DTB record types. MA35 image lists and DDR selections are saved separately from legacy series.
+For **eMMC** or **SD**, **USB MSC** exposes storage to the host; reserved bytes must align to 512. **Eject** exits this mode after host writes are flushed and the filesystem is unmounted. The OS may modify exposed storage. Format, DTB/Bootargs, mass production, secure boot and OTP/PKCS#11 remain unavailable. A missing/zero PDID mapping does not verify board compatibility; see the [MA35 CLI notes](../README.md#ma35-cli).
 
 <p align="center">
 	<img src="screenshot/21_confirm_reconnect.png" alt="Re-Connect confirmation" width="450" />

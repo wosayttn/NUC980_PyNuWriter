@@ -2561,6 +2561,20 @@ class BatchScriptTests(unittest.TestCase):
 
 
 class SessionTests(unittest.TestCase):
+    def test_ma35_session_requires_endpoint_one_and_preserves_legacy_rejection(self):
+        device = self.device((0x01, 0x81))
+        core, util = self.modules()
+        with patch.object(nuwriter.importlib, "import_module", side_effect=[core, util]):
+            session = nuwriter.UsbSession(device, 10000, profile=nuwriter.MA35_PROFILE)
+            self.assertEqual(session.transport.out_endpoint, 1)
+            session.close()
+        device = self.device((0x02, 0x81))
+        core, util = self.modules()
+        with patch.object(nuwriter.importlib, "import_module", side_effect=[core, util]):
+            with self.assertRaisesRegex(nuwriter.NuWriterError, "MA35"):
+                nuwriter.UsbSession(device, 10000, profile=nuwriter.MA35_PROFILE)
+        device.write.assert_not_called()
+
     def device(self, endpoints=(0x02, 0x81), address=3):
         device = Mock(bus=1, port_numbers=(2, 3), address=address)
         device.is_kernel_driver_active.return_value = False
@@ -2639,48 +2653,433 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(util.dispose_resources.call_count, 2)
 
 
-class Nuc970ProtocolTests(unittest.TestCase):
-    def test_nuc990_cli_and_storage_parameters_match_nuc980(self):
-        config980 = fixture_config()
-        settings = {section: dict(config980.ini[section]) for section in config980.ini.sections()}
-        settings["RUN"]["chip"] = "nuc990"
-        settings["DDR"]["ddr"] = "COMING_SOON.ini"
-        for mode in nuwriter.NUC980_PROFILE.media:
-            with self.subTest(mode=mode):
-                config980.ini.set("RUN", "mode", mode)
-                config980.mode = mode
-                settings["RUN"]["mode"] = mode
-                if mode in {"SPINOR", "SPINAND"}:
-                    config980.ini.set(mode, "using_user_defined", "yes")
-                    settings[mode]["using_user_defined"] = "yes"
-                config990 = nuwriter.RunConfig(None, PROJECT_ROOT, settings=settings, chip="nuc990")
-                self.assertEqual(config990.user_info(), config980.user_info())
-                prepared = SimpleNamespace(image=SimpleNamespace(execute=0x8000, parameters={}), file_length=16)
-                self.assertEqual(nuwriter.loader_header(config990, prepared), nuwriter.loader_header(config980, prepared))
-        with patch.object(nuwriter, "discover_devices", side_effect=AssertionError("USB access forbidden")):
-            self.assertEqual(nuwriter.main(["--chip", "nuc990", "-a", "COMING_SOON.ini", "--check"]), 0)
-            self.assertEqual(nuwriter.main(["--chip", "nuc990", "-e", "spinand", "all", "--check"]), 0)
+class Ma35ProtocolTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="MA35 offline ! ")
+        self.root = Path(self.directory.name).resolve()
+        self.image = self.root / "image.bin"
+        self.image.write_bytes(bytes(range(250)) * 20)
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def config(self, mode="SPINOR", operation="program"):
+        values = {"run": "read" if operation in {"read", "erase", "msc"} else "program", "image_num": "1",
+                  "image0_type": "data", "image0_path": str(self.image), "image0_start_offset": "0x0",
+                  "sdram_path": str(self.image), "exe_addr": "0x80000000", "option": "download",
+                  "read_path": str(self.root / "readback.bin")}
+        config = nuwriter.RunConfig(None, PROJECT_ROOT,
+                                    settings={"RUN": {"chip": "ma35", "mode": mode}, mode: values,
+                                              "DDR": {"ddr": "MA35D16F887C.bin"}}, chip="ma35")
+        config.operation, config.initialize, config.compatible = operation, False, True
+        config.byte_range, config.ma35_option = (0, len(self.image.read_bytes())), 0
+        return config
+
+    def info(self, pdid=4):
+        values = dict.fromkeys(nuwriter.MA35_INFO_FIELDS, 0)
+        values.update(nand_page_per_block=64, nand_page_size=2048, nand_block_count=1024, nand_spare_size=64,
+                      spinand_page_per_block=64, spinand_page_size=2048, spinand_block_count=1024,
+                      spinand_spare_size=64, emmc_blocks=0x1000000, sd_blocks=0x2000000, pdid=pdid)
+        return values
+
+    def test_ma35_native_resources_info_and_pdid_are_consistent(self):
+        config = self.config()
+        self.assertEqual(config.profile.out_endpoint, 1)
+        self.assertEqual(config.profile.address_bits, 64)
+        self.assertEqual(nuwriter.MA35_INFO_STRUCT.size, 84)
+        self.assertNotEqual(nuwriter.MA35_INFO_STRUCT.format, nuwriter.NUC980_INFO_STRUCT.format)
+        data, filename = nuwriter.load_ddr(config.ddr(), config.profile)
+        self.assertEqual(len(data), 4528)
+        self.assertEqual(filename, "xusb.bin")
+        self.assertEqual(self.info()["pdid"], nuwriter.Ma35Protocol.expected_pdid(config))
+        address, payload = nuwriter.load_xusb(config.xusb(filename), config.profile)
+        self.assertEqual(address, 0x87000000)
+        self.assertEqual(nuwriter.hashlib.sha256(payload).hexdigest(),
+                         "92067eededef3136d65e4d83c55904bf8c71eff2983c193b6a4817596d0958e1")
+        auto = self.config()
+        auto.ini.set("DDR", "ddr", "ddr_auto.bin")
+        self.assertEqual(nuwriter.Ma35Protocol.expected_pdid(auto), 0)
+        self.assertEqual(len(nuwriter.load_ddr(auto.ddr(), auto.profile)[0]), 9128)
+        for path in (PROJECT_ROOT / "sys_cfg" / "ma35").glob("*.bin"):
+            self.assertGreater(len(nuwriter.load_ddr(path, config.profile)[0]), 0)
         with self.assertRaises(nuwriter.NuWriterError):
-            nuwriter.load_ddr(PROJECT_ROOT / "sys_cfg" / "nuc970" / "NUC972DF62Y.ini", "nuc990")
+            nuwriter.Ma35Protocol.load_ddr(PROJECT_ROOT / "xusb" / "ma35" / "enc_ma35_nuwriter.bin")
 
-    def test_nuc990_profile_uses_nuc980_protocol_and_own_resources(self):
+    def test_ma35_native_attach_skips_final_firmware_ack_and_checks_pdid(self):
+        config = self.config("SDRAM", "attach")
+        transport = Mock(timeout=10000)
+        reconnected = Mock(timeout=10000)
+        info = self.info()
+        reconnected.read.return_value = nuwriter.MA35_INFO_STRUCT.pack(*(info[name] for name in nuwriter.MA35_INFO_FIELDS))
+        reconnect = Mock(return_value=reconnected)
+        writer = nuwriter.create_writer(config, transport, reconnect)
+        self.assertIsInstance(writer, nuwriter.Ma35Writer)
+        self.assertEqual(writer.attach()["pdid"], 4)
+        data = config.ddr().read_bytes()
+        firmware = config.xusb("xusb.bin").read_bytes()
+        writes = [call.args[0] for call in transport.write.call_args_list]
+        self.assertEqual(writes[:3], [struct.pack("<II", len(data), 0x28030000), data,
+                                    struct.pack("<II", len(firmware), 0x87000000)])
+        self.assertEqual(b"".join(writes[3:]), firmware)
+        expected = [len(data), nuwriter.ACK] + [4096] * ((len(firmware) - 1) // 4096)
+        self.assertEqual([call.args[0] for call in transport.expect.call_args_list], expected)
+        transport.read_word.assert_not_called()
+        reconnected.set_raw_media.assert_called_once_with(5)
+        self.assertEqual(len(reconnected.write.call_args.args[0]), 84)
+        reconnected.read_word.assert_called_once_with()
+        reconnect.assert_called_once_with()
+        info["pdid"] = 13
+        reconnected.read.return_value = nuwriter.MA35_INFO_STRUCT.pack(*(info[name] for name in nuwriter.MA35_INFO_FIELDS))
+        with self.assertRaisesRegex(nuwriter.NuWriterError, "PDID mismatch"):
+            writer.get_info()
+
+    def test_ma35_write_verify_preserves_high_address_and_length_prefixes(self):
+        config = self.config(operation="program_verify")
+        data = self.image.read_bytes()
+        transport = Mock(timeout=10000)
+        transport.read_word.side_effect = [0, 4096, len(data) - 4096]
+        transport.read.side_effect = [data[:4096], data[4096:]]
+        writer = nuwriter.create_writer(config, transport)
+        writer.program(0x100000000, data)
+        writes = [call.args[0] for call in transport.write.call_args_list]
+        self.assertEqual(writes[0], struct.pack("<QQII", 0x100000000, len(data), 2, 0))
+        self.assertEqual(writes[1], struct.pack("<QQII", 0x100000000, len(data), 4, 0))
+        self.assertEqual(writes[2:], [struct.pack("<I", 4096), struct.pack("<I", len(data) - 4096)])
+        transport.send_chunks.assert_called_once_with(data)
+        self.assertEqual([call.args[0] for call in transport.set_raw_media.call_args_list], [3, 3])
+
+    def test_ma35_ram_download_matches_reference_without_extra_info_query(self):
+        device = SimpleNamespace(bus=2, port_numbers=(4, 1, 4), address=7)
+        transport = Mock(timeout=10000)
+        transport.read.side_effect = AssertionError("RAM download must not introduce a storage INFO exchange")
+        session = Mock(transport=transport)
+        session_class = Mock(return_value=session)
+        session_class.device_identity.side_effect = nuwriter.UsbSession.device_identity
+        arguments = ["--chip", "ma35", "-w", "ddr", "0x80400000", str(self.image), "-o", "execute"]
+        with (
+            patch.object(nuwriter, "discover_devices", return_value=[device]),
+            patch.object(nuwriter, "UsbSession", session_class),
+            patch.object(nuwriter, "run_pre_attach_hook") as hook,
+        ):
+            self.assertEqual(nuwriter.main(arguments), 0)
+        transport.set_raw_media.assert_called_once_with(0)
+        transport.write.assert_called_once_with(struct.pack("<QQII", 0x80400000, self.image.stat().st_size, 2, 2))
+        transport.expect.assert_called_once_with(nuwriter.ACK)
+        transport.send_chunks.assert_called_once_with(self.image.read_bytes())
+        transport.read_word.assert_called_once_with()
+        hook.assert_not_called()
+        session.close.assert_called_once_with()
+
+    def test_ma35_msc_matches_reference_without_extra_info_query(self):
+        device = SimpleNamespace(bus=2, port_numbers=(4, 1, 4), address=7)
+        for media, wire_media in (("emmc", 2), ("sd", 7)):
+            for option in (0, 6):
+                with self.subTest(media=media, option=option):
+                    output = io.StringIO()
+                    transport = Mock(timeout=10000)
+                    transport.read.side_effect = AssertionError("MSC must not introduce a storage INFO exchange")
+                    session = Mock(transport=transport)
+                    session_class = Mock(return_value=session)
+                    session_class.device_identity.side_effect = nuwriter.UsbSession.device_identity
+                    arguments = ["--chip", "ma35", "--device", "2:4.1.4", "-s", media, "0x0"]
+                    if option:
+                        arguments.extend(["-o", "eject"])
+                    with (
+                        patch.object(nuwriter, "discover_devices", return_value=[device]),
+                        patch.object(nuwriter, "UsbSession", session_class),
+                        patch.object(nuwriter, "run_pre_attach_hook") as hook,
+                        patch.object(sys, "stdout", output),
+                    ):
+                        self.assertEqual(nuwriter.main(arguments), 0)
+                    self.assertNotIn("Passed", output.getvalue())
+                    self.assertIn("request acknowledged; host disk state is not verified", output.getvalue())
+                    self.assertIn("eMMC" if wire_media == 2 else "SD", output.getvalue())
+                    transport.set_raw_media.assert_called_once_with(wire_media)
+                    transport.write.assert_called_once_with(struct.pack("<QQII", 0, 0, 5, option))
+                    transport.expect.assert_called_once_with(nuwriter.ACK)
+                    transport.read_word.assert_not_called()
+                    transport.send_chunks.assert_not_called()
+                    hook.assert_not_called()
+                    session.close.assert_called_once_with()
+
+    def test_ma35_program_timeouts_identify_each_transfer_stage(self):
+        for method, stage in (("set_raw_media", "media selection"), ("write", "header transmission"),
+                              ("expect", "header acknowledgement"), ("send_chunks", "data transfer"),
+                              ("read_word", "completion acknowledgement")):
+            with self.subTest(stage=stage):
+                transport = Mock(timeout=10000)
+                getattr(transport, method).side_effect = OSError(10060, "Operation timed out")
+                writer = nuwriter.create_writer(self.config("SDRAM", "download"), transport)
+                with self.assertRaisesRegex(nuwriter.NuWriterError, stage) as error:
+                    writer.program(0x80400000, b"RAM", nuwriter.Ma35Protocol.EXECUTE)
+                self.assertIn("0x80400000", str(error.exception))
+                self.assertIn("10060", str(error.exception))
+                self.assertLessEqual(transport.set_raw_media.call_count, 1)
+                if method in {"set_raw_media", "write", "expect"}:
+                    transport.send_chunks.assert_not_called()
+
+    def test_ma35_read_trims_sd_padding_and_rejects_bad_transfer_lengths(self):
+        config = self.config("SD", "read")
+        config.byte_range = (0, 3)
+        transport = Mock(timeout=10000)
+        transport.read_word.return_value = 512
+        transport.read.return_value = b"abc" + bytes(509)
+        writer = nuwriter.create_writer(config, transport)
+        writer.info = self.info()
+        writer.read_flash()
+        self.assertEqual((self.root / "readback.bin").read_bytes(), b"abc")
+        self.assertEqual(transport.write.call_args.args[0], struct.pack("<I", 512))
+        for count in (0, 65536):
+            with self.subTest(count=count):
+                transport.read_word.return_value = count
+                with self.assertRaises(nuwriter.NuWriterError):
+                    list(writer.receive(3))
+
+    def test_ma35_erase_and_msc_use_native_actions(self):
+        config = self.config(operation="erase")
+        config.byte_range = (0x1000, 0x2000)
+        transport = Mock(timeout=10000)
+        transport.read_word.side_effect = [0, 50, 100]
+        writer = nuwriter.create_writer(config, transport)
+        writer.run([])
+        self.assertEqual(transport.write.call_args_list[0].args[0], struct.pack("<QQII", 0x1000, 0x2000, 3, 0))
+        config.mode, config.operation, config.byte_range, config.ma35_option = "SD", "msc", (512, 0), 6
+        writer.run([])
+        self.assertEqual(transport.write.call_args.args[0], struct.pack("<QQII", 512, 0, 5, 6))
+
+    def test_ma35_transport_uses_endpoint_one(self):
+        device = Mock()
+        device.write.return_value = 3
+        nuwriter.UsbTransport(device, out_endpoint=1).write(b"abc")
+        device.write.assert_called_once_with(1, b"abc", timeout=10000)
+
+    def test_ma35_pack_checks_all_ranges_before_first_write(self):
+        config = self.config()
+        data = nuwriter.Ma35Protocol.encode_pack([(0, 0, b"first"), (17, 0, b"misaligned")])
+        prepared = nuwriter.PreparedImage(nuwriter.Image(self.image, 3, 0, 0), data, len(data))
+        transport = Mock(timeout=10000)
+        writer = nuwriter.create_writer(config, transport)
+        with self.assertRaisesRegex(nuwriter.NuWriterError, "align"):
+            writer.run([prepared])
+        transport.write.assert_not_called()
+        transport.set_raw_media.assert_not_called()
+
+    def test_ma35_cli_checks_native_routes_without_hardware(self):
+        output = str(self.root / "readback.bin")
+        routes = [
+            ["-a", "MA35D16F887C.bin"], ["-a", "ddr_auto.bin"],
+            ["-w", "ddr", "0x80000000", str(self.image), "-o", "execute"],
+            ["-w", "spinor", "0x100000000", str(self.image), "-o", "verify"],
+            ["-r", "emmc", "0x100000000", "512", output], ["-r", "sd", "all", output],
+            ["-r", "nand", "all", output, "-o", "withbad"],
+            ["-e", "spinand", "all"], ["-e", "spinor", "4096", "4096"],
+            ["-s", "emmc", "512", "-o", "eject"],
+        ]
+        with patch.object(nuwriter, "discover_devices", side_effect=AssertionError("USB forbidden")), \
+             patch.object(nuwriter, "run_pre_attach_hook", side_effect=AssertionError("Reset forbidden")), \
+             patch.object(nuwriter, "preflight", wraps=nuwriter.preflight) as validate:
+            for arguments in routes:
+                with self.subTest(arguments=arguments):
+                    self.assertEqual(nuwriter.main(["--chip", "ma35"] + arguments + ["--check"]), 0)
+                    self.assertEqual(validate.call_args.args[0].profile.name, "ma35")
+            for arguments in (["-w", "otp", str(self.image)], ["-c", "secure.json"],
+                              ["-w", "nand", "0", str(self.image), "-o", "raw"],
+                              ["-w", "ddr", "0", str(self.image), "--dtb", str(self.image), "--dtb-addr", "4096"],
+                              ["-a", "MA35D16F887C.bin", "-m"], ["-r", "spinor", "all", output]):
+                with self.subTest(rejected=arguments):
+                    self.assertEqual(nuwriter.main(["--chip", "ma35"] + arguments + ["--check"]), 1)
+        self.assertFalse(Path(output).exists())
+
+    def test_ma35_cli_generates_native_pack_with_tfa_and_high_offsets(self):
+        path = self.root / "pack.json"
+        output = self.root / "pack.bin"
+        path.write_text(json.dumps({"image": [{"file": self.image.name, "offset": "0x100000000", "type": "tfa"}]}))
+        arguments = ["--chip", "ma35", "-p", str(path), "--media", "emmc", "--output", str(output)]
+        with patch.object(nuwriter, "discover_devices", side_effect=AssertionError("USB forbidden")):
+            self.assertEqual(nuwriter.main(arguments + ["--check"]), 0)
+            self.assertFalse(output.exists())
+            self.assertEqual(nuwriter.main(arguments), 0)
+        self.assertEqual(nuwriter.Ma35Protocol.decode_pack(output.read_bytes()),
+                         [(0x100000000, 1, self.image.read_bytes())])
+        path.write_text(json.dumps({"output": None, "image": [{"file": self.image.name, "type": 0}]}))
+        self.assertEqual(nuwriter.main(["--chip", "ma35", "-p", str(path), "--check"]), 1)
+
+    def test_ma35_public_helpers_share_native_64_bit_rules(self):
+        output = self.root / "api-pack.bin"
+        with patch.object(nuwriter, "discover_devices", side_effect=AssertionError("USB forbidden")):
+            self.assertEqual(nuwriter.do_img_program("spinor", 0x100000000, self.image,
+                                                    chip="ma35", check=True), 0)
+            self.assertEqual(nuwriter.do_img_read("emmc", 0x100000000, self.root / "read.bin", length=512,
+                                                 chip="ma35", check=True), 0)
+            nuwriter.create_pack_file([{"file": self.image, "offset": "0x100000000", "type": "tfa"}],
+                                      output, media="emmc", chip="ma35")
+        self.assertEqual(nuwriter.Ma35Protocol.decode_pack(output.read_bytes()),
+                         [(0x100000000, 1, self.image.read_bytes())])
+
+    def test_ma35_pack_preserves_64_bit_offsets_without_changing_nuc990(self):
+        images = [(0x100000000, 0, b"prepared MA35 data")]
+        data = nuwriter.Ma35Protocol.encode_pack(images)
+        self.assertEqual(nuwriter.Ma35Protocol.decode_pack(data), images)
+        self.assertEqual(struct.unpack_from("<QQII", data, 16),
+                         (len(images[0][2]), 0x100000000, 0, 0xFFFFFFFF))
+        with self.assertRaises(ValueError):
+            nuwriter.Nuc990Protocol.decode_pack(data)
+
+    def test_ma35_request_keeps_64_bit_fields_and_native_actions(self):
+        protocol = nuwriter.Ma35Protocol
+        self.assertEqual(protocol.request(0x100000000, 0x200000000, protocol.WRITE),
+                         struct.pack("<QQII", 0x100000000, 0x200000000, 2, 0))
+        self.assertEqual(protocol.REQUEST.size, 24)
+        self.assertEqual(protocol.request(0, 0, protocol.ERASE), struct.pack("<QQII", 0, 0, 3, 0))
+        for values in ((-1, 1, protocol.WRITE), (0, 0, protocol.WRITE),
+                       (0xFFFFFFFFFFFFFFFF, 2, protocol.READ), (0, 1, 99),
+                       (0, 1, protocol.WRITE, 0x100000000)):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                protocol.request(*values)
+
+
+class Nuc990ProtocolTests(unittest.TestCase):
+    def config(self, operation="attach"):
+        settings = {"RUN": {"chip": "nuc990", "mode": "SDRAM"}, "DDR": {"ddr": "NUC990.ini"},
+                    "SDRAM": {"sdram_path": "image.bin", "exe_addr": "0x8000", "option": "download"}}
+        config = nuwriter.RunConfig(None, PROJECT_ROOT, settings=settings, chip="nuc990")
+        config.operation = operation
+        return config
+
+    def test_nuc990_resources_are_native_and_ddr_pairs_are_preserved(self):
         profile = nuwriter.get_chip_profile(" NUC990 ")
-        self.assertIs(profile, nuwriter.NUC990_PROFILE)
-        for name in nuwriter.ChipProfile.__dataclass_fields__:
-            if name not in {"name", "display_name", "ddr_subdir", "xusb_subdir"}:
-                with self.subTest(field=name):
-                    self.assertEqual(getattr(profile, name), getattr(nuwriter.NUC980_PROFILE, name))
-        self.assertEqual(profile.ddr_subdir, "nuc990")
-        self.assertEqual(profile.xusb_subdir, "nuc990")
-        data, xusb_name = nuwriter.load_ddr(PROJECT_ROOT / "sys_cfg" / "nuc990" / "COMING_SOON.ini", profile)
-        self.assertGreater(len(data), 0)
-        self.assertEqual(xusb_name, "xusb128.bin")
-        for filename in profile.xusb_names.values():
-            with self.subTest(xusb=filename):
-                address, payload = nuwriter.load_xusb(PROJECT_ROOT / "xusb" / "nuc990" / filename)
-                self.assertGreater(address, 0)
-                self.assertGreater(len(payload), 0)
+        self.assertIsNone(profile.info_struct)
+        self.assertEqual(profile.media, {"SDRAM": 0, "NAND": 1, "SD": 2, "SD1": 3, "SPINOR": 4, "SPINAND": 5})
+        root = PROJECT_ROOT / "sys_cfg" / "nuc990"
+        self.assertEqual({path.name for path in root.glob("*.ini")}, {"NUC990.ini", "NUC990_360MHz.ini"})
+        for path in root.glob("*.ini"):
+            data, filename = nuwriter.load_ddr(path, profile)
+            expected = b"".join(struct.pack("<II", *(int(value, 0) for value in line.split("=")))
+                                 for line in path.read_text().splitlines() if line.strip())
+            self.assertEqual(data, expected)
+            self.assertEqual(filename, "xusb.bin")
+        firmware = PROJECT_ROOT / "xusb" / "nuc990" / "xusb.bin"
+        self.assertEqual({path.name for path in firmware.parent.glob("*.bin")}, {"xusb.bin"})
+        address, payload = nuwriter.load_xusb(firmware, profile)
+        self.assertEqual(address, 0x01F00000)
+        self.assertEqual(payload, firmware.read_bytes())
+        self.assertEqual(nuwriter.hashlib.sha256(payload).hexdigest(),
+                         "a53b6be35e2e1bea92bb69f30f17d5f7a8710bd44c94d1cb0b20620b511c73ad")
+        with self.assertRaises(nuwriter.NuWriterError):
+            nuwriter.load_xusb(PROJECT_ROOT / "xusb" / "nuc980" / "xusb128.bin", profile)
+        with self.assertRaises(nuwriter.NuWriterError):
+            nuwriter.load_ddr(PROJECT_ROOT / "sys_cfg" / "nuc970" / "NUC972DF62Y.ini", profile)
 
+    def test_nuc990_writer_dispatch_and_native_attach(self):
+        config = self.config()
+        transport = Mock()
+        transport.read_word.return_value = nuwriter.TRANSFER_SIZE
+        reconnected = Mock()
+        reconnect = Mock(return_value=reconnected)
+        writer = nuwriter.create_writer(config, transport, reconnect)
+        self.assertIsInstance(writer, nuwriter.Nuc990Writer)
+        self.assertIsInstance(nuwriter.create_writer(fixture_config(), Mock()), nuwriter.NucWriter)
+        self.assertEqual(writer.attach(), {})
+        data, filename = nuwriter.load_ddr(config.ddr(), config.profile)
+        firmware = config.xusb(filename).read_bytes()
+        writes = [call.args[0] for call in transport.write.call_args_list]
+        self.assertEqual(writes[:3], [struct.pack("<II", len(data), 0xBC000000), data,
+                                    struct.pack("<II", len(firmware), 0x01F00000)])
+        self.assertEqual(b"".join(writes[3:]), firmware)
+        self.assertEqual([call.args[0] for call in transport.expect.call_args_list], [len(data), nuwriter.ACK])
+        self.assertEqual(transport.read_word.call_count, (len(firmware) + 4095) // 4096)
+        transport.set_type.assert_not_called()
+        reconnect.assert_called_once_with()
+        with self.assertRaises(nuwriter.NuWriterError):
+            nuwriter.NucWriter(config, transport)
+
+    def test_nuc990_bad_boot_ack_stops_before_reconnect(self):
+        transport = Mock()
+        transport.read_word.return_value = 0
+        reconnect = Mock()
+        with self.assertRaisesRegex(nuwriter.NuWriterError, "chunk ACK mismatch"):
+            nuwriter.create_writer(self.config(), transport, reconnect).attach()
+        reconnect.assert_not_called()
+
+    def test_nuc990_cli_writes_native_pack_and_rejects_legacy_image_transforms(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image = root / "image.bin"
+            image.write_bytes(b"prepared image")
+            output = root / "pack.bin"
+            config = root / "pack.json"
+            document = {"chip": "nuc990", "mode": "spinor", "output": str(output),
+                        "image": [{"file": str(image), "offset": "0x3000", "type": "data"}]}
+            config.write_text(json.dumps(document))
+            with patch.object(nuwriter, "discover_devices", side_effect=AssertionError("USB forbidden")):
+                self.assertEqual(nuwriter.main(["--chip", "nuc990", "-p", str(config), "--check"]), 0)
+                self.assertFalse(output.exists())
+                self.assertEqual(nuwriter.main(["--chip", "nuc990", "-p", str(config)]), 0)
+                self.assertEqual(nuwriter.Nuc990Protocol.decode_pack(output.read_bytes()),
+                                 [(0x3000, 0, image.read_bytes())])
+                for kind in ("env", "partition", "loader"):
+                    document["image"][0]["type"] = kind
+                    config.write_text(json.dumps(document))
+                    self.assertEqual(nuwriter.main(["--chip", "nuc990", "-p", str(config), "--check"]), 1)
+
+    def test_nuc990_ram_uses_direct_media_and_execute_option(self):
+        for execute in (False, True):
+            with self.subTest(execute=execute):
+                transport = Mock()
+                writer = nuwriter.create_writer(self.config("download"), transport)
+                writer.run((b"RAM payload", 0x8000, execute, b"", 0))
+                transport.set_raw_media.assert_called_once_with(0)
+                transport.write.assert_called_once_with(struct.pack("<4I", 0x8000, 11, 1, 2 if execute else 0))
+                transport.expect.assert_called_once_with(nuwriter.ACK)
+                transport.send_chunks.assert_called_once_with(b"RAM payload")
+                transport.read_word.assert_called_once_with()
+        device = Mock()
+        nuwriter.UsbTransport(device).set_raw_media(4)
+        device.ctrl_transfer.assert_called_once_with(0x40, 0xB0, wValue=4, wIndex=0,
+                                                     data_or_wLength=b"", timeout=10000)
+
+    def test_nuc990_unverified_storage_is_blocked_before_hardware(self):
+        with patch.object(nuwriter, "discover_devices") as discover, \
+             patch.object(nuwriter, "run_pre_attach_hook") as hook, \
+             patch.object(nuwriter, "UsbSession") as session:
+            self.assertEqual(nuwriter.main(["--chip", "nuc990", "-e", "spinand", "all"]), 1)
+            self.assertEqual(nuwriter.main(["--chip", "nuc990", "-e", "spinand", "all", "--check"]), 0)
+            discover.assert_not_called()
+            hook.assert_not_called()
+            session.assert_not_called()
+        config = self.config()
+        config.mode = "SPINAND"
+        transport = Mock()
+        with self.assertRaisesRegex(nuwriter.NuWriterError, "76-byte"):
+            nuwriter.create_writer(config, transport).get_info()
+        transport.write.assert_not_called()
+        with patch.object(nuwriter, "discover_devices", side_effect=AssertionError("USB forbidden")):
+            self.assertEqual(nuwriter.main(["--chip", "nuc990", "-a", "NUC990.ini", "--check"]), 0)
+
+    def test_nuc990_commands_have_the_native_layout(self):
+        protocol = nuwriter.Nuc990Protocol
+        self.assertEqual(protocol.request(0x3000, 0x1000, protocol.WRITE),
+                         struct.pack("<4I", 0x3000, 0x1000, 1, 0))
+        self.assertEqual(protocol.request(0, 0, protocol.ERASE), struct.pack("<4I", 0, 0, 2, 0))
+        for values in ((0, 0, protocol.WRITE), (-1, 1, protocol.READ),
+                       (0xFFFFFFFF, 2, protocol.READ), (0, 4, 99)):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                protocol.request(*values)
+
+    def test_nuc990_pack_matches_the_native_container(self):
+        images = [(0x3000, 0, b"native NUC990"), (0x10000, 0, bytes(range(17)))]
+        data = nuwriter.Nuc990Protocol.encode_pack(images)
+        self.assertEqual(data[:4], b" TVN")
+        self.assertEqual(struct.unpack_from("<I", data, 4)[0], nuwriter.zlib.crc32(data[8:]))
+        self.assertEqual(struct.unpack_from("<QQII", data, 16), (len(images[0][2]), 0x3000, 0, 0xFFFFFFFF))
+        self.assertEqual(len(data) % 16, 0)
+        self.assertEqual(nuwriter.Nuc990Protocol.decode_pack(data), images)
+        for bad in (data[:-1], data + bytes(16), data[:40] + b"!" + data[41:], b"bad"):
+            with self.subTest(data=bad[:16]), self.assertRaises(ValueError):
+                nuwriter.Nuc990Protocol.decode_pack(bad)
+
+
+class Nuc970ProtocolTests(unittest.TestCase):
     def nuc970_config(self, mode="SPINOR", operation="program", ddr="NUC972DF62Y.ini"):
         settings = {
             "RUN": {"chip": "nuc970", "mode": mode, "pack": "no", "all_device": "no"},

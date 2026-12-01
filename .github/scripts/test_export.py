@@ -502,9 +502,24 @@ class ExportTests(unittest.TestCase):
             self.assertTrue((source / "xusb" / "nuc980" / "xusb128.bin").is_file())
             self.assertTrue((source / "sys_cfg" / "nuc970" / "NUC972DF62Y.ini").is_file())
             self.assertTrue((source / "xusb" / "nuc970" / "xusb32.bin").is_file())
-            self.assertTrue((source / "sys_cfg" / "nuc990" / "COMING_SOON.ini").is_file())
-            for name in ("xusb16.bin", "xusb.bin", "xusb64.bin", "xusb128.bin"):
-                self.assertTrue((source / "xusb" / "nuc990" / name).is_file())
+            self.assertEqual({path.name for path in (source / "sys_cfg" / "nuc990").glob("*.ini")},
+                             {"NUC990.ini", "NUC990_360MHz.ini"})
+            firmware = source / "xusb" / "nuc990" / "xusb.bin"
+            self.assertEqual({path.name for path in firmware.parent.glob("*.bin")}, {"xusb.bin"})
+            self.assertEqual(export.hashlib.sha256(firmware.read_bytes()).hexdigest(),
+                             "a53b6be35e2e1bea92bb69f30f17d5f7a8710bd44c94d1cb0b20620b511c73ad")
+            self.assertFalse((source / "nuc990.py").exists())
+            ddr = source / "sys_cfg" / "ma35"
+            self.assertEqual(len(list(ddr.glob("*.bin"))), 31)
+            mapping_bytes = (ddr / "mapping.txt").read_bytes()
+            self.assertEqual(mapping_bytes, (export.ROOT / "sys_cfg" / "ma35" / "mapping.txt").read_bytes())
+            self.assertEqual(export.hashlib.sha256(mapping_bytes.replace(b"\r\n", b"\n")).hexdigest(),
+                             "739b27dd75a92aabcab5614c28a85d5ead3bc77447fb4beffe55c7222f1cd504")
+            firmware = source / "xusb" / "ma35"
+            self.assertEqual(len(list(firmware.glob("*.bin"))), 8)
+            self.assertEqual(export.hashlib.sha256((firmware / "xusb.bin").read_bytes()).hexdigest(),
+                             "92067eededef3136d65e4d83c55904bf8c71eff2983c193b6a4817596d0958e1")
+            self.assertFalse((source / "ma35.py").exists())
 
 
 if __name__ == "__main__":

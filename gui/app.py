@@ -16,13 +16,14 @@ from pathlib import Path
 import psutil
 
 from PySide6.QtCore import QByteArray, QIODevice, QProcess, QProcessEnvironment, QRect, QRegularExpression, QSaveFile, QSettings, QStandardPaths, QSysInfo, QTemporaryFile, Qt, QTimer, Signal, qVersion
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette, QPixmap, QRegion, QRegularExpressionValidator, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPalette, QPixmap, QRegion, QRegularExpressionValidator, QTextCharFormat, QTextCursor
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
-    QHeaderView, QLabel, QLayout, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
+    QHeaderView, QInputDialog, QLabel, QLayout, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QRadioButton, QSpinBox, QStackedWidget,
-    QStyle, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
+    QStyle, QTabBar, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 import backend
@@ -121,14 +122,24 @@ class TextLineEdit(QLineEdit):
 
 
 class HexLineEdit(QLineEdit):
-    def __init__(self, value="0x0", parent=None):
+    def __init__(self, value="0x0", parent=None, bits=32):
         try:
-            value = hex(backend.number(str(value)))
+            value = hex(backend.number(str(value), bits))
         except (ValueError, TypeError):
             value = str(value)
         super().__init__(value, parent)
-        self.setValidator(QRegularExpressionValidator(QRegularExpression("0[xX][0-9a-fA-F]{1,8}"), self))
-        self.setToolTip("32-bit hexadecimal value: 0x0 to 0xffffffff")
+        self.set_bits(bits)
+
+    def set_bits(self, bits):
+        if getattr(self, "bits", None) == bits:
+            return
+        previous = self.validator()
+        self.bits = bits
+        expression = "0[xX][0-9a-fA-F]{1," + str(bits // 4) + "}"
+        self.setValidator(QRegularExpressionValidator(QRegularExpression(expression), self))
+        self.setToolTip(f"{bits}-bit hexadecimal value: 0x0 to {hex((1 << bits) - 1)}")
+        if previous is not None:
+            previous.deleteLater()
 
 
 def validate_edits(*fields):
@@ -139,7 +150,7 @@ def validate_edits(*fields):
 
 
 def setting_widgets(owner):
-    supported = (QLineEdit, QComboBox, QCheckBox, QRadioButton, QSpinBox, QPlainTextEdit)
+    supported = (QLineEdit, QComboBox, QTabBar, QCheckBox, QRadioButton, QSpinBox, QPlainTextEdit)
     for name, value in vars(owner).items():
         if isinstance(value, supported):
             yield name, value
@@ -160,6 +171,8 @@ def capture_widgets(owner):
             values[name] = widget.isChecked()
         elif isinstance(widget, QComboBox):
             values[name] = widget.currentData() if widget.currentData() is not None else widget.currentText()
+        elif isinstance(widget, QTabBar):
+            values[name] = widget.tabText(widget.currentIndex())
         elif isinstance(widget, QSpinBox):
             values[name] = widget.value()
         elif isinstance(widget, QLineEdit) and not widget.isReadOnly() and widget.hasAcceptableInput():
@@ -182,6 +195,10 @@ def restore_widgets(owner, values):
             index = widget.findData(value)
             if index < 0:
                 index = widget.findText(str(value))
+            if index >= 0:
+                widget.setCurrentIndex(index)
+        elif isinstance(widget, QTabBar) and isinstance(value, str):
+            index = next((index for index in range(widget.count()) if widget.tabText(index) == value), -1)
             if index >= 0:
                 widget.setCurrentIndex(index)
         elif isinstance(widget, QSpinBox) and type(value) is int and widget.minimum() <= value <= widget.maximum():
@@ -218,9 +235,41 @@ def bind_dialog_settings(dialog, key):
     dialog.finished.connect(remember)
 
 
+def plug_icon():
+    svg = b'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+        fill="none" stroke="#005fb8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <metadata>
+Lucide plug icon: https://lucide.dev/icons/plug
+ISC License
+Copyright (c) 2026 Lucide Icons and Contributors
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+        </metadata>
+        <path d="M12 22v-5"/>
+        <path d="M9 8V2"/>
+        <path d="M15 8V2"/>
+        <path d="M7 8h10v4a5 5 0 0 1-10 0Z"/>
+    </svg>'''
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    renderer = QSvgRenderer(QByteArray(svg))
+    painter = QPainter(pixmap)
+    renderer.render(painter)
+    painter.end()
+    return QIcon(pixmap)
+
+
 def button(text, icon, callback):
     control = QPushButton(text)
-    control.setIcon(control.style().standardIcon(icon))
+    control.setIcon(icon if isinstance(icon, QIcon) else control.style().standardIcon(icon))
     control.clicked.connect(callback)
     control.setMinimumHeight(30)
     return control
@@ -412,6 +461,37 @@ class BackendRunner(QWidget):
             self.process.kill()
 
 
+class MediaTabs(QTabBar):
+    currentTextChanged = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.setAccessibleName("Choose Type")
+        self.setExpanding(False)
+        self.setUsesScrollButtons(True)
+        self.setElideMode(Qt.TextElideMode.ElideNone)
+        self.currentChanged.connect(lambda index: self.currentTextChanged.emit(self.tabText(index)))
+
+    def addItems(self, items):
+        for text in items:
+            self.addTab(text)
+
+    def clear(self):
+        while self.count():
+            self.removeTab(self.count() - 1)
+
+    def currentText(self):
+        return self.tabText(self.currentIndex())
+
+    def itemText(self, index):
+        return self.tabText(index)
+
+    def setCurrentText(self, text):
+        index = next((index for index in range(self.count()) if self.tabText(index) == text), -1)
+        if index >= 0:
+            self.setCurrentIndex(index)
+
+
 class MediaPages(QStackedWidget):
     def __init__(self):
         super().__init__()
@@ -431,6 +511,7 @@ class RangeDialog(QDialog):
         self.setWindowTitle("NuWriter - Erase" if erase else "NuWriter - Read")
         self.media = media
         self.erase = erase
+        self.bits = 64 if isinstance(parent, MainWindow) and parent.current_chip() == "ma35" else 32
         self.setMinimumWidth(500)
         layout = QVBoxLayout(self)
         self.all_flash = QCheckBox("Erase All" if erase else "Read All")
@@ -440,9 +521,9 @@ class RangeDialog(QDialog):
         self.filename = TextLineEdit()
         if not erase:
             form.addRow("Save File:", browse_control(self.filename, self.select_output))
-        self.start = HexLineEdit("0x0")
-        self.length = HexLineEdit("0x20000")
-        self.flash_size = HexLineEdit("0x800000")
+        self.start = HexLineEdit("0x0", bits=self.bits)
+        self.length = HexLineEdit("0x20000", bits=self.bits)
+        self.flash_size = HexLineEdit("0x800000", bits=self.bits)
         form.addRow("Start (bytes):", self.start)
         form.addRow("Length (bytes):", self.length)
         if media == "SPI NOR" and not erase:
@@ -464,11 +545,11 @@ class RangeDialog(QDialog):
         try:
             if not self.all_flash.isChecked():
                 validate_edits(self.start, self.length)
-                if backend.number(self.length.text()) == 0:
+                if backend.number(self.length.text(), self.bits) == 0:
                     raise ValueError("Length must be greater than zero.")
             elif self.media == "SPI NOR" and not self.erase:
                 validate_edits(self.flash_size)
-                if backend.number(self.flash_size.text()) == 0:
+                if backend.number(self.flash_size.text(), self.bits) == 0:
                     raise ValueError("Flash size must be greater than zero.")
             if not self.erase:
                 validate_edits(self.filename)
@@ -596,6 +677,16 @@ class FlashPanel(QWidget):
         for index, control in enumerate((self.program_button, self.verify_button, self.read_button, self.erase_button)):
             row.addWidget(control, index // 2, index % 2)
         row.addWidget(self.format_button, 1, 1)
+        self.msc_controls = QWidget()
+        msc_layout = QHBoxLayout(self.msc_controls)
+        msc_layout.setContentsMargins(0, 0, 0, 0)
+        self.msc_button = button("USB MSC", QStyle.StandardPixmap.SP_DriveHDIcon, lambda: self.storage(False))
+        self.msc_button.setToolTip("Expose MA35 eMMC/SD as USB mass storage")
+        self.eject_button = button("Eject", QStyle.StandardPixmap.SP_DialogCloseButton, lambda: self.storage(True))
+        self.eject_button.setToolTip("Exit MA35 USB mass storage after flushing host filesystem writes")
+        msc_layout.addWidget(self.msc_button)
+        msc_layout.addWidget(self.eject_button)
+        row.addWidget(self.msc_controls, 1, 1)
         right.addLayout(row)
         self.alignment = QLabel()
         self.alignment.setWordWrap(True)
@@ -604,15 +695,19 @@ class FlashPanel(QWidget):
         parameters.setMinimumHeight(280)
 
     def resizeEvent(self, event):
-        compact = self.width() < 900
         self.layout().setDirection(QBoxLayout.Direction.LeftToRight)
         self.images_table.setMinimumHeight(140)
-        for index, radio in enumerate(self.kind_buttons.values()):
+        self.arrange_image_types()
+        super().resizeEvent(event)
+
+    def arrange_image_types(self):
+        compact = self.width() < 900
+        visible = [radio for radio in self.kind_buttons.values() if not radio.isHidden()]
+        for index, radio in enumerate(visible):
             self.kind_layout.addWidget(radio, index // 2 if compact else 0, index % 2 if compact else index)
         kinds = self.kind_layout.parentWidget()
         kinds.setMinimumHeight(self.kind_layout.minimumSize().height())
         kinds.updateGeometry()
-        super().resizeEvent(event)
 
     def add_image(self):
         filenames, _ = QFileDialog.getOpenFileNames(self, "Choose image", "", "All files (*)")
@@ -633,8 +728,9 @@ class FlashPanel(QWidget):
     def switch_media(self, media):
         if self.current_media:
             self.media_images[self.current_media] = self.images
-        self.current_media = media
-        self.images = self.media_images.setdefault(media, [])
+        key = f"ma35:{media}" if self.window.current_chip() == "ma35" else media
+        self.current_media = key
+        self.images = self.media_images.setdefault(key, [])
         self.refresh()
         self.filename.clear()
         self.aes_key.clear()
@@ -706,11 +802,18 @@ class FlashPanel(QWidget):
     def update_availability(self):
         media = self.window.media.currentText()
         chip = self.window.current_chip()
+        native = chip in {"nuc990", "ma35"}
+        self.offset.set_bits(64 if chip == "ma35" else 32)
+        for name in ("Environment", "Loader"):
+            self.kind_buttons[name].setVisible(not native)
+        if native and any(self.kind_buttons[name].isChecked() for name in ("Environment", "Loader")):
+            self.kind_buttons["Data"].setChecked(True)
+        self.arrange_image_types()
         kind = next(name for name, radio in self.kind_buttons.items() if radio.isChecked())
         packed = kind == "Pack"
         is_nuc970 = chip == "nuc970"
         self.offset.setEnabled(not packed)
-        self.execute.setEnabled(not packed)
+        self.execute.setEnabled(not packed and not native)
         self.aes_key_label.setVisible(is_nuc970)
         self.aes_key_row.setVisible(is_nuc970)
         self.aes_key.setEnabled(is_nuc970 and kind in {"Data", "Loader"})
@@ -718,13 +821,24 @@ class FlashPanel(QWidget):
         has_aes = is_nuc970 and bool(self.aes_key.text().strip())
         self.verify_button.setEnabled(kind == "Data" and not has_aes)
         self.verify_button.setToolTip("Read back and compare; never programs. Unencrypted Data images only.")
-        self.erase_button.setEnabled(media != "SD/eMMC")
-        self.erase_button.setVisible(media != "SD/eMMC")
+        self.erase_button.setEnabled(media not in {"SD/eMMC", "eMMC", "SD"})
+        self.erase_button.setVisible(media not in {"SD/eMMC", "eMMC", "SD"})
         self.format_button.setVisible(media == "SD/eMMC")
+        self.msc_controls.setVisible(chip == "ma35" and media in {"eMMC", "SD"})
         self.erase_button.setToolTip("Erase is not supported for SD/eMMC." if media == "SD/eMMC" else "Erase flash")
         alignment = {"SPI NOR": "Write alignment: 4 KiB; read alignment: 64 KiB.",
+                     "eMMC": "Address alignment: 512 bytes.", "SD": "Address alignment: 512 bytes.",
                      "SD/eMMC": "Address alignment: 512 bytes."}.get(media, "Address alignment: one flash erase block.")
+        if chip == "ma35" and media == "SPI NOR":
+            alignment = "Address alignment: 4 KiB."
         self.alignment.setText(alignment)
+        for control in (self.program_button, self.verify_button, self.read_button, self.erase_button):
+            if chip == "nuc990":
+                control.setEnabled(False)
+                control.setToolTip("NUC990 storage is disabled until the XUSB INFO layout is confirmed (76/80 bytes).")
+            elif control in (self.program_button, self.read_button):
+                control.setEnabled(True)
+                control.setToolTip("")
 
     def program(self):
         try:
@@ -767,6 +881,18 @@ class FlashPanel(QWidget):
                 self.window.submit(command, warning="Erase the selected flash range?\nThis permanently deletes data and cannot be undone.")
             except (ValueError, OSError) as error:
                 self.window.error(str(error))
+
+    def storage(self, eject):
+        reserved, accepted = QInputDialog.getText(self, "NuWriter - USB MSC", "Reserved bytes (hex):", text="0x0")
+        if not accepted:
+            return
+        try:
+            command = backend.storage(self.window.target(), self.window.media.currentText(), reserved, eject)
+            warning = ("Exit USB mass storage?\nFlush and unmount the host filesystem first to avoid data loss."
+                       if eject else "Expose the selected storage to the host?\nThe operating system may mount it and write data.")
+            self.window.submit(command, warning=warning)
+        except (ValueError, OSError) as error:
+            self.window.error(str(error))
 
     def format(self):
         dialog = FormatDialog(self.window)
@@ -825,6 +951,12 @@ class RamPanel(QWidget):
         self.update_fields()
 
     def update_fields(self):
+        native = self.window.current_chip() in {"nuc990", "ma35"}
+        self.address.set_bits(64 if self.window.current_chip() == "ma35" else 32)
+        self.dtb_enabled.setEnabled(not native)
+        if native:
+            self.dtb_enabled.setChecked(False)
+            self.bootargs_enabled.setChecked(False)
         self.dtb.setEnabled(self.dtb_enabled.isChecked())
         self.dtb_address.setEnabled(self.dtb_enabled.isChecked())
         self.bootargs_enabled.setEnabled(self.dtb_enabled.isChecked())
@@ -933,18 +1065,28 @@ class PackImageDialog(QDialog):
         form.addRow("Image file:", browse_control(self.filename, self.browse))
         self.kind = QComboBox()
         items = ["data", "env", "loader", "linux", "partition"]
+        if chip == "nuc990":
+            items = ["data"]
+        if chip == "ma35":
+            items = list(backend.MA35_PACK_TYPES)
         if chip == "nuc970":
             items.append("mtp")
         self.kind.addItems(items)
         kind = self.original.get("type", "data")
         if type(kind) is int:
-            kind = {0: "data", 2: "loader", 3: "linux", 15: "mtp"}.get(kind, str(kind))
-        kind = {"environment": "env", "uboot": "loader"}.get(str(kind).lower(), str(kind).lower())
+            names = ({value: name for name, value in backend.MA35_PACK_TYPES.items()} if chip == "ma35"
+                     else {0: "data", 2: "loader", 3: "linux", 15: "mtp"})
+            kind = names.get(kind, str(kind))
+        kind = str(kind).lower()
+        if chip != "ma35":
+            kind = {"environment": "env", "uboot": "loader"}.get(kind, kind)
         if self.kind.findText(kind) == -1:
             self.kind.addItem(kind)
         self.kind.setCurrentText(str(kind))
-        self.offset = HexLineEdit(str(self.original.get("offset", self.original.get("address", "0x0"))))
+        self.bits = 64 if chip == "ma35" else 32
+        self.offset = HexLineEdit(str(self.original.get("offset", self.original.get("address", "0x0"))), bits=self.bits)
         self.execute = HexLineEdit(str(self.original.get("exec_addr", self.original.get("execute_address", "0x200"))))
+        self.execute.setEnabled(chip not in {"nuc990", "ma35"})
         form.addRow("Image Type:", self.kind)
         form.addRow("Start offset (bytes):", self.offset)
         form.addRow("Execute address:", self.execute)
@@ -984,11 +1126,15 @@ class PackImageDialog(QDialog):
     def validate(self):
         try:
             validate_edits(self.filename, self.offset, self.execute, self.aes_key)
+            if self.chip == "nuc990" and self.kind.currentText() != "data":
+                raise ValueError("NUC990 Pack requires prepared Data images.")
+            if self.chip == "ma35" and self.kind.currentText() not in backend.MA35_PACK_TYPES:
+                raise ValueError("MA35 Pack requires a prepared native image type.")
             extra = json.loads(self.parameters.toPlainText())
             if not isinstance(extra, dict):
                 raise ValueError("Additional parameters must be a JSON object.")
             image = dict(extra)
-            image.update(type=self.kind.currentText(), offset=hex(backend.number(self.offset.text())))
+            image.update(type=self.kind.currentText(), offset=hex(backend.number(self.offset.text(), self.bits)))
             if self.filename.text().strip():
                 image["file"] = self.filename.text().strip()
             elif image["type"] != "partition":
@@ -1076,9 +1222,10 @@ class PackPanel(QWidget):
                 if declared_chip.strip().lower() != self.window.current_chip():
                     raise ValueError(f"Pack JSON is for {declared_chip.upper()}; switch Series to {declared_chip.upper()} first.")
             mode = str(document.get("mode", document.get("media", backend.MEDIA[self.media.itemText(0)]))).lower()
-            selected = next((name for name, value in backend.MEDIA.items() if value == mode), None)
-            if mode == "emmc":
-                selected = "SD/eMMC"
+            if mode == "emmc" and self.window.current_chip() != "ma35":
+                mode = "sd"
+            selected = next((self.media.itemText(index) for index in range(self.media.count())
+                             if backend.MEDIA[self.media.itemText(index)] == mode), None)
             if selected not in [self.media.itemText(index) for index in range(self.media.count())]:
                 raise ValueError("Unsupported pack media.")
             self.media.setCurrentText(selected)
@@ -1390,34 +1537,35 @@ class MainWindow(QMainWindow):
         controls_layout = QVBoxLayout(self.controls)
         controls_layout.setContentsMargins(0, 0, 0, 0)
         target_row = QHBoxLayout()
-        target_row.addWidget(QLabel("Series:"))
         self.chip = QComboBox()
         self.chip.addItems(sorted(backend.CHIPS))
         self.chip.setCurrentText("NUC980")
-        target_row.addWidget(self.chip)
         self.chip_ddr = dict(backend.CHIP_DDR_DEFAULTS)
         self.active_chip = "nuc980"
-        self.media = QComboBox()
+        self.media = MediaTabs()
         self.media.addItems(backend.CHIP_MEDIA["nuc980"])
         self.media.setCurrentText("SDRAM")
-        self.media.setFixedWidth((self.media.sizeHint().width() * 5 + 3) // 4)
-        target_row.addWidget(QLabel("DDR Init:"))
         self.ddr = QComboBox()
+        self.ddr.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.ddr.setMinimumContentsLength(14)
         self.populate_ddr("nuc980", str(self.settings.value("ddr", "NUC980DK71YC.ini")))
-        target_row.addWidget(self.ddr, 1)
-        target_row.addWidget(QLabel("Choose Type:"))
-        target_row.addWidget(self.media)
-        self.reconnect_button = button("Re-Connect", QStyle.StandardPixmap.SP_BrowserReload, self.attach)
-        target_row.addWidget(self.reconnect_button)
+        target_row.addWidget(self.media, 1)
+        self.reconnect_button = button("Attach", plug_icon(), self.attach)
         device_row = QHBoxLayout()
-        device_row.addWidget(QLabel("USB Device:"))
-        self.devices = QComboBox()
-        self.devices.addItem("Auto (single device)", "")
-        self.devices.setMinimumContentsLength(20)
-        device_row.addWidget(self.devices)
+        device_row.setSpacing(4)
         self.refresh_button = button("Refresh", QStyle.StandardPixmap.SP_BrowserReload, self.refresh_devices)
         device_row.addWidget(self.refresh_button)
-        device_row.addStretch()
+        device_row.addWidget(QLabel("Target:"))
+        self.devices = QComboBox()
+        self.devices.addItem("None", "")
+        self.devices.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.devices.setMinimumContentsLength(8)
+        device_row.addWidget(self.devices)
+        device_row.addWidget(QLabel("Series:"))
+        device_row.addWidget(self.chip)
+        device_row.addWidget(QLabel("DDR Init:"))
+        device_row.addWidget(self.ddr, 1)
+        device_row.addWidget(self.reconnect_button)
         outer.addLayout(device_row)
         controls_layout.addLayout(target_row)
         self.pages = MediaPages()
@@ -1451,16 +1599,16 @@ class MainWindow(QMainWindow):
         self.console_button = button("Console", QStyle.StandardPixmap.SP_ComputerIcon, self.open_console)
         self.console_button.setCheckable(True)
         self.console_button.setToolTip("Show or hide serial console")
-        device_row.addWidget(self.console_button)
+        banner_layout.addWidget(self.console_button)
         self.trace_button = button("USB Trace", QStyle.StandardPixmap.SP_DriveNetIcon, self.open_trace)
         self.trace_button.setCheckable(True)
         self.trace_button.setToolTip("Show to enable USB trace; hide to disable")
         self.trace_window.visibility_changed.connect(self.trace_button.setChecked)
-        device_row.addWidget(self.trace_button)
+        banner_layout.addWidget(self.trace_button)
         self.log_button = button("Op. log", QStyle.StandardPixmap.SP_FileDialogDetailedView, self.open_log)
         self.log_button.setCheckable(True)
         self.log_button.setToolTip("Show or hide operation log")
-        device_row.addWidget(self.log_button)
+        banner_layout.addWidget(self.log_button)
         outer.addLayout(footer)
         self.chip.currentTextChanged.connect(self.change_chip)
         self.media.currentTextChanged.connect(self.change_media)
@@ -1479,7 +1627,7 @@ class MainWindow(QMainWindow):
         directory = backend.ROOT / "sys_cfg" / chip
         prefix = Path("sys_cfg") / chip
         if directory.is_dir():
-            for path in sorted(directory.glob("*.ini")):
+            for path in sorted(directory.glob("*.bin" if chip == "ma35" else "*.ini")):
                 self.ddr.addItem(path.name, (prefix / path.name).as_posix())
         default_name = backend.CHIP_DDR_DEFAULTS[chip]
         index = self.ddr.findText(preferred) if preferred else -1
@@ -1507,6 +1655,7 @@ class MainWindow(QMainWindow):
         self.media.blockSignals(False)
         self.pack.update_for_chip(chip)
         self.mass.update_for_chip(chip)
+        self.ram.update_fields()
         self.change_media()
         self.flash.update_availability()
 
@@ -1524,7 +1673,10 @@ class MainWindow(QMainWindow):
         saved = self.settings.value("flash_images", {})
         if isinstance(saved, dict):
             for media, images in saved.items():
-                if media not in ("SPI NOR", "SPI NAND", "NAND", "SD/eMMC") or not isinstance(images, list):
+                native = media.startswith("ma35:")
+                label = media.removeprefix("ma35:")
+                allowed = backend.CHIP_PACK_MEDIA["ma35"] if native else ("SPI NOR", "SPI NAND", "NAND", "SD/eMMC", "SDH0", "SDH1")
+                if label not in allowed or not isinstance(images, list):
                     continue
                 restored = []
                 for image in images:
@@ -1537,14 +1689,15 @@ class MainWindow(QMainWindow):
                         aes_key = image.get("aes_key", "")
                         if not isinstance(aes_key, str) or any(ord(character) < 32 for character in aes_key):
                             aes_key = ""
-                        restored.append(backend.ImageEntry(filename, image["kind"], hex(backend.number(image["offset"])),
+                        restored.append(backend.ImageEntry(filename, image["kind"], hex(backend.number(image["offset"], 64 if native else 32)),
                                                            hex(backend.number(image["execute"])), aes_key))
                     except (KeyError, TypeError, ValueError):
                         continue
                 self.flash.media_images[media] = restored
         flash_media = self.settings.value("flash_media")
         if isinstance(flash_media, str) and flash_media in self.flash.media_images:
-            self.flash.switch_media(flash_media)
+            if flash_media.startswith("ma35:") == (self.current_chip() == "ma35"):
+                self.flash.switch_media(flash_media.removeprefix("ma35:"))
         self.flash.updating = True
         restore_widgets(self.flash, self.settings.value("flash", {}))
         self.flash.updating = False
@@ -1785,7 +1938,8 @@ class MainWindow(QMainWindow):
     def set_busy(self, busy):
         self.controls.setEnabled(not busy)
         self.devices.setEnabled(not busy and self.media.currentText() != "Mass Production")
-        self.refresh_button.setEnabled(not busy)
+        for control in (self.refresh_button, self.chip, self.ddr, self.reconnect_button):
+            control.setEnabled(not busy)
         if busy:
             self.status.setText("Running")
             self.status.setToolTip("")
@@ -1819,10 +1973,14 @@ class MainWindow(QMainWindow):
     def operation_finished(self, success, message):
         if success and self.operation == "List devices":
             self.devices.clear()
-            self.devices.addItem("Auto (single device)", "")
+            self.devices.addItem("None", "")
             for path in backend.device_paths("\n".join(self.collected)):
                 self.devices.addItem(path, path)
+            if self.devices.count() > 1:
+                self.devices.setCurrentIndex(1)
             message = f"Found {self.devices.count() - 1} device(s)"
+        elif success and self.operation in {"USB MSC export", "USB MSC eject"}:
+            message = "MSC request acknowledged; host disk state is not verified."
         elif success and self.verification:
             try:
                 backend.compare_files(self.verification[1], self.verification[2])
@@ -1837,7 +1995,10 @@ class MainWindow(QMainWindow):
         self.cleanup_snapshot()
         self.progress.setRange(0, 100)
         self.progress.setValue(100 if success else 0)
-        self.status.setText("Passed" if success else "Failed")
+        status = "Passed" if success else "Failed"
+        if success and self.operation in {"USB MSC export", "USB MSC eject"}:
+            status = "Acknowledged"
+        self.status.setText(status)
         self.status.setToolTip(message)
         self.append_output(message)
 

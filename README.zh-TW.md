@@ -1,8 +1,9 @@
-# NUC980 / NUC970 / NUC990 PyNuWriter
+# NUC980 / NUC970 / NUC990 / MA35 PyNuWriter
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
-NUC980、NUC970 / N9H30 與 NUC990 USB 燒錄與 RAM 下載工具（NUC970 另支援 MTP/OTP 金鑰燒錄與 AES 加密）。NUC990 目前沿用 NUC980 協定。圖形介面操作請參閱 [GUI 手冊](gui/README.zh-TW.md)。
+NUC980、NUC970 / N9H30 與 NUC990 USB 燒錄與 RAM 下載工具（NUC970 另支援 MTP/OTP 金鑰燒錄與 AES 加密）。NUC990 原生整合目前提供 DDR/XUSB 初始化、RAM 下載／執行與離線 Pack。圖形介面操作請參閱 [GUI 手冊](gui/README.zh-TW.md)。
+MA35 可使用原生 CLI `--chip ma35` 或 GUI **Series → MA35**。
 
 ## 下載獨立執行版本
 
@@ -116,9 +117,10 @@ python gui/app.py
 ## 連接板子
 
 將板子設為 USB Boot 模式，連接板子的 USB Device 埠與電腦。
-**所有燒錄、讀取、擦除、初始化與打包指令皆須明確指定 `--chip nuc980`、`--chip nuc970` 或 `--chip nuc990`**（不自動偵測）。
+**所有燒錄、讀取、擦除、初始化與打包指令皆須明確指定 `--chip nuc980`、`--chip nuc970`、`--chip nuc990` 或 `--chip ma35`**（不自動偵測）。
 NUC980 DDR 設定位於 `sys_cfg/nuc980/`（範例使用 `NUC980DK71YC.ini`），NUC970 / N9H30 DDR 設定位於 `sys_cfg/nuc970/`（範例使用 `NUC972DF62Y.ini`）。
-NUC990 使用 `sys_cfg/nuc990/` 與 `xusb/nuc990/`，目前 DDR 設定為 `COMING_SOON.ini`；實機操作前須確認設定與韌體適用於您的板子。
+NUC990 使用 `sys_cfg/nuc990/NUC990.ini` 或 `NUC990_360MHz.ini`，以及原生 raw `xusb/nuc990/xusb.bin`。請選擇適用於板子的 DDR 設定，不可與 NUC980 資源混用。
+**NUC990 實機儲存操作暫停用：**原始參考工具宣告 INFO 傳輸為 76 bytes，解碼卻需要 80 bytes。讀寫、擦除、格式化與量產須先確認對應韌體版型。Boot Header 轉換、Secure Boot、OTP 與 DTB/Bootargs 執行尚未實作；離線 Pack 僅接受預先產生的 Data 映像。
 
 ```bash
 python nuwriter.py --list
@@ -135,7 +137,7 @@ python nuwriter.py --chip nuc970 -a NUC972DF62Y.ini
 不連接板子，先驗證 NUC990 初始化設定：
 
 ```bash
-python nuwriter.py --chip nuc990 -a COMING_SOON.ini --check
+python nuwriter.py --chip nuc990 -a NUC990.ini --check
 ```
 
 板子重置或重新上電後須再次初始化。**初始化可能透過 CH341 重置板子。** 未使用該轉接器時，請手動重置至 USB Boot 模式。
@@ -168,17 +170,56 @@ python nuwriter.py --chip nuc980 -r spinand all backup.bin
 python nuwriter.py --chip nuc980 -e spinand all
 ```
 
-依需求替換媒體與 `--chip`。NUC980 與 NUC990 支援 `ddr`、`nand`、`spinand`、`spinor`、`sd`/`emmc`；NUC970 支援 `ddr`、`nand`、`spinor`、`sd`/`emmc`、`mtp`（不支援 `spinand`）。位址與長度單位為 byte，十六進位數值須加 `0x`。
+依需求替換媒體與 `--chip`。NUC980 支援 `ddr`、`nand`、`spinand`、`spinor`、`sd`/`emmc`；NUC970 支援 `ddr`、`nand`、`spinor`、`sd`/`emmc`、`mtp`（不支援 `spinand`）。NUC990 離線 Pack 另區分 `sd`（SDH0）與 `sd1`（SDH1），實機儲存操作仍停用。位址與長度單位為 byte，十六進位數值須加 `0x`。
 
 | 媒體 | 寫入起點對齊 | 讀取起點對齊 | 擦除單位 |
 | --- | --- | --- | --- |
-| `nand`, `spinand`（SPI NAND：NUC980/NUC990） | Flash 區塊 | Flash 區塊 | Flash 區塊 |
+| `nand`, `spinand`（SPI NAND：NUC980） | Flash 區塊 | Flash 區塊 | Flash 區塊 |
 | `spinor` | 4 KiB | 64 KiB | 64 KiB |
 | `sd`, `emmc` | 512 bytes | 512 bytes | 不支援 |
 
 SPI NOR 全區讀取須加上 `--flash-size`，指定容量（bytes）。
 讀取與驗證不涵蓋 OOB 或每個實體壞區塊。
 替換 UBI 映像前，須擦除舊 rootfs 區域，包含超出新映像長度的尾端。
+
+### MA35 CLI
+
+MA35 使用 MA35D1_NuWriter 協定、`sys_cfg/ma35/` 與 `xusb/ma35/` 原生二進位資源及 PDID 對照表。請選擇適用板子的 DDR。已對照的非零 PDID 不符時會停止操作；`ddr_auto.bin`、未列入對照表的 DDR 檔名或裝置 PDID 為零，不代表已驗證晶片身分相符。
+`emmc` 與 `sd` 是不同媒體。位址／長度為 64-bit byte 值；SPI NOR 起點對齊 4 KiB、eMMC/SD 對齊 512 bytes、NAND/SPI NAND 依裝置回報的擦除區塊對齊。上方舊系列單位表不適用 MA35。
+
+以下僅驗證輸入。請自備 MA35 映像，不要使用 NUC980 範例。確認板子、位址與操作後才移除 `--check`；初始化可能執行 reset hook。
+
+```bash
+python nuwriter.py --chip ma35 -a MA35D16F887C.bin --check
+```
+
+```bash
+python nuwriter.py --chip ma35 -w spinor 0x0 MA35_IMAGE.bin -o verify --check
+```
+
+```bash
+python nuwriter.py --chip ma35 -r emmc 0x0 0x20000 readback.bin --check
+```
+
+```bash
+python nuwriter.py --chip ma35 -s emmc 0x0 --check
+```
+
+```bash
+python nuwriter.py --chip ma35 -s emmc 0x0 -o eject --check
+```
+
+原生 Pack JSON 的映像路徑以 JSON 所在目錄為基準，使用預先產生的二進位檔與原生 type 0–6（Data/TFA/U-Boot/Linux/DDR/TEE/DTB），不進行 Loader 或加密轉換：
+
+```json
+{"image": [{"file": "MA35_IMAGE.bin", "offset": "0x0", "type": 0}]}
+```
+
+```bash
+python nuwriter.py --chip ma35 -p pack-ma35.json --media spinor --output pack.bin --check
+```
+
+`-e nand|spinand|spinor all` 會刪除資料，`-o scrub` 可能包含壞區；NAND/SPI NAND 讀取可用 `-o withbad`，SPI NOR 全讀須加 `--flash-size`。已提供 Pack/MSC；raw 寫入、Convert、Unpack/Stuff、安全載入器、OTP/PKCS#11、量產及 DTB/Bootargs 尚未開放。複製的選用載入器僅為資源，實機行為仍須在板子上驗證。
 
 ### NUC970 AES 加密與 MTP / OTP
 
